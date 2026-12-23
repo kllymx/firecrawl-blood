@@ -1,0 +1,94 @@
+namespace fcb
+
+test "link-local and metadata addresses are never reachable" {
+    assert never_reachable("169.254.169.254")
+    assert never_reachable("100.100.100.200")
+    assert never_reachable("::ffff:169.254.169.254")
+    assert never_reachable("fe80::1")
+    assert !never_reachable("127.0.0.1")
+    assert !never_reachable("93.184.215.14")
+}
+
+test "robots rules: longest match wins and Allow wins a tie" {
+    let r = parse_robots("User-agent: *\nDisallow: /private\nAllow: /private/ok\nDisallow: /*.json$\nSitemap: https://e.com/s.xml\n")
+    assert !robots_allowed(r, "/private/x")
+    assert robots_allowed(r, "/private/ok/1")
+    assert !robots_allowed(r, "/a/b.json")
+    assert robots_allowed(r, "/a/b.jsonp")
+    assert r.sitemaps.len() == 1
+}
+
+test "menus before the first paragraph go, content lists stay" {
+    let para = "This paragraph is long enough to count as real prose for the edge rule, well past sixty characters."
+    let md = "- [A](https://e.com/a)\n- [B](https://e.com/b)\n- [C](https://e.com/c)\n\n$para\n\n$para\n\n$para\n\n$para\n\n$para\n\n$para\n\n$para\n\n## See also\n\n- [D](https://e.com/d)\n- [E](https://e.com/e)\n- [F](https://e.com/f)"
+    let out = strip_edge_link_blocks(md)
+    assert !out.contains("[A]")
+    assert out.contains("[D]")
+}
+
+test "crawl file names follow Local's" {
+    assert file_name_for("https://docs.example.com/a/b?x=1", 0) == "0001-docs.example.com_a_b_x_1.md"
+    assert scope_prefix("/docs/intro") == "/docs/intro/"
+    assert scope_prefix("/docs/page.html") == "/docs/"
+}
+
+test "Unicode URLs go out percent-encoded" {
+    assert wire_url("https://ru.wikipedia.org/wiki/Веб") == "https://ru.wikipedia.org/wiki/%D0%92%D0%B5%D0%B1"
+    assert wire_url("https://bücher.example/") == "https://xn--bcher-kva.example/"
+}
+
+test "one_line keeps UTF-8 and flattens control characters" {
+    assert one_line("  Café\tdocs\n日本 ünïcode ") == "Café docs 日本 ünïcode"
+}
+
+priv fn page_route(path: str, html: str) -> http.StubRoute {
+    http.StubRoute { matcher: .Exact { path: path.clone() }, reply: .Ok { status: 200, body: std.bytes.of_str(html) } }
+}
+
+priv fn site() -> http.ClientStubConfig {
+    http.ClientStubConfig {
+        routes: [
+            page_route("/robots.txt", "User-agent: *\nDisallow: /secret\n"),
+            page_route("/", "<main><p>Home</p><a href=\"/a\">a</a><a href=\"/b/\">b</a><a href=\"/secret/x\">s</a><a href=\"/gone\">g</a><a href=\"https://other.com/\">o</a></main>"),
+            page_route("/a", "<main><p>Page A</p><a href=\"/b\">b again</a><a href=\"/c\">c</a></main>"),
+            page_route("/b", "<main><p>Page B</p></main>"),
+            page_route("/c", "<main><p>Page C</p></main>"),
+        ],
+        default_reply: .Some(.Ok { status: 404 }),
+    }
+}
+
+test "crawl visits each page once, in order, and keeps out of what robots.txt forbids" {
+    provide { http.Client.Stub(site()), Direct, std.tasks.PoolTasks } {
+        let r = crawl_site("https://e.com/", CrawlOpts { concurrency: 4 })
+        assert r.pages.len() == 4
+        assert r.pages[0].url == "https://e.com/"
+        assert r.pages[3].markdown.contains("Page C")
+        assert r.robots_blocked.len() == 1
+        assert r.errors.len() == 1
+    }
+}
+
+test "crawl stops at the limit, and a failed page gives its place back" {
+    provide { http.Client.Stub(site()), Direct, std.tasks.PoolTasks } {
+        assert crawl_site("https://e.com/", CrawlOpts { limit: 2, concurrency: 8 }).pages.len() == 2
+        assert crawl_site("https://e.com/", CrawlOpts { limit: 4, concurrency: 8 }).pages.len() == 4
+        assert crawl_site("https://e.com/", CrawlOpts { max_depth: 0, concurrency: 8 }).pages.len() == 1
+    }
+}
+
+test "an unknown certificate authority falls back to the outer Web; other failures do not" {
+    let ok: http.StubReply = .Ok { status: 200 }
+    let unknown: http.StubReply = .Err { kind: .Tls { kind: .UnknownCa, detail: "" } }
+    let expired: http.StubReply = .Err { kind: .Tls { kind: .Expired, detail: "" } }
+    provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(ok) }), Direct } {
+        provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(unknown) }), OrOuter } {
+            let r = Web.send(request("https://e.com/", 1000), false)?
+            assert r.status == 200
+        }
+        provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(expired) }), OrOuter } {
+            let failed = try { Web.send(request("https://e.com/", 1000), false)?; false } catch { _ => true }
+            assert failed
+        }
+    }
+}

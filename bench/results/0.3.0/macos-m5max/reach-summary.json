@@ -1,0 +1,12 @@
+{
+  "homepages": 300,
+  "local_off": {
+    "usable": 167,
+    "via_cloud": 0
+  },
+  "fcb_off": {
+    "usable": 147,
+    "via_cloud": 0
+  },
+  "both_off": 137
+}

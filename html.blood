@@ -1,0 +1,1147 @@
+/// HTML to markdown in one pass over the bytes. A tag scanner, not a WHATWG tree builder: it
+/// builds no tree, parses a tag's attributes once, and writes straight into the output buffer.
+namespace fcb
+
+pub struct Page {
+    pub title: str = ""
+    pub description: str = ""
+    pub markdown: str = ""
+    pub links: Vec<str> = []
+}
+
+/// A byte range of the document. `on` tells an empty value from an absent one.
+@derive(Copy) priv struct Span {
+    s: u64 = 0
+    e: u64 = 0
+    on: bool = false
+}
+
+@derive(Copy) priv struct Attrs {
+    href: Span = Span {}
+    src: Span = Span {}
+    alt: Span = Span {}
+    class: Span = Span {}
+    id: Span = Span {}
+    role: Span = Span {}
+    name: Span = Span {}
+    property: Span = Span {}
+    content: Span = Span {}
+    label: Span = Span {}
+    aria_hidden: Span = Span {}
+    style: Span = Span {}
+    hidden: bool = false
+    /// Where the element's content starts.
+    after: u64 = 0
+}
+
+priv struct Conv {
+    out: std.bytes.Bytes
+    /// Resolved hrefs of the open links, end to end; `href_starts` splits them.
+    hrefs: std.bytes.Bytes
+    href_starts: Vec<u64> = []
+    link_starts: Vec<u64> = []
+    base: str = ""
+    origin: str = ""
+    dir: str = ""
+    main_only: bool = true
+    want_links: bool = true
+    skip: u64 = 0
+    skip_depth: u64 = 0
+    pending_space: bool = false
+    pre: u64 = 0
+    lists: Vec<u64> = []
+    quote: u64 = 0
+    title: str = ""
+    description: str = ""
+    links: Vec<str> = []
+    in_main: u64 = 0
+    in_cell: u64 = 0
+    row_cells: u64 = 0
+    rows: u64 = 0
+    item_start: bool = false
+    /// Bytes [[holds_code]] may still read, so nested hidden elements cannot make a page quadratic.
+    peek: u64 = 0
+    /// Whether class and id rules apply, whether the open skip came from one, and how much text
+    /// such skips dropped.
+    class_rules: bool = true
+    skip_by_class: bool = false
+    dropped: u64 = 0
+}
+
+@inline priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 12 }
+
+@inline priv fn is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+@inline priv fn is_name_byte(b: u8) -> bool {
+    is_alpha(b) || (b >= '0' && b <= '9') || b == '-' || b == ':' || b == '_'
+}
+
+@inline priv fn lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// A name as one integer: up to 8 bytes packed lowercase, longer ones hashed with the top bit set.
+priv fn key(h: [u8], s: u64, e: u64) -> u64 {
+    let k: u64 = 0
+    if e - s <= 8 {
+        let sh: u64 = 0
+        for i in s..e {
+            k = k | (lower_byte(h[i]).to_u64() << sh)
+            sh += 8
+        }
+        return k
+    }
+    k = 0xcbf29ce484222325
+    for i in s..e { k = (k ^ lower_byte(h[i]).to_u64()).wrapping_mul(0x100000001b3) }
+    k | 0x8000000000000000
+}
+
+priv fn k(name: str) -> u64 { key(name, 0, name.len()) }
+
+priv const K_A: u64 = k("a");
+priv const K_ARTICLE: u64 = k("article");
+priv const K_ASIDE: u64 = k("aside");
+priv const K_B: u64 = k("b");
+priv const K_BASE: u64 = k("base");
+priv const K_BLOCKQUOTE: u64 = k("blockquote");
+priv const K_BODY: u64 = k("body");
+priv const K_BR: u64 = k("br");
+priv const K_CODE: u64 = k("code");
+priv const K_DETAILS: u64 = k("details");
+priv const K_DIV: u64 = k("div");
+priv const K_EM: u64 = k("em");
+priv const K_FOOTER: u64 = k("footer");
+priv const K_H1: u64 = k("h1");
+priv const K_H6: u64 = k("h6");
+priv const K_HEAD: u64 = k("head");
+priv const K_HEADER: u64 = k("header");
+priv const K_HR: u64 = k("hr");
+priv const K_HTML: u64 = k("html");
+priv const K_I: u64 = k("i");
+priv const K_IMG: u64 = k("img");
+priv const K_KBD: u64 = k("kbd");
+priv const K_LI: u64 = k("li");
+priv const K_MAIN: u64 = k("main");
+priv const K_MATH: u64 = k("math");
+priv const K_META: u64 = k("meta");
+priv const K_NAV: u64 = k("nav");
+priv const K_OL: u64 = k("ol");
+priv const K_P: u64 = k("p");
+priv const K_PRE: u64 = k("pre");
+priv const K_SAMP: u64 = k("samp");
+priv const K_SPAN: u64 = k("span");
+priv const K_STRONG: u64 = k("strong");
+priv const K_TABLE: u64 = k("table");
+priv const K_TD: u64 = k("td");
+priv const K_TH: u64 = k("th");
+priv const K_TITLE: u64 = k("title");
+priv const K_TR: u64 = k("tr");
+priv const K_UL: u64 = k("ul");
+
+priv const VOID: [u64; 14] = [
+    k("br"), k("img"), k("hr"), k("meta"), k("link"), k("input"), k("source"), k("track"), k("area"), k("base"),
+    k("col"), k("embed"), k("param"), k("wbr"),
+];
+priv const RAW: [u64; 10] = [
+    k("script"), k("style"), k("title"), k("textarea"), k("noscript"), k("iframe"), k("xmp"), k("noembed"),
+    k("noframes"), k("template"),
+];
+priv const SKIPPED: [u64; 12] = [
+    k("head"), k("svg"), k("canvas"), k("object"), k("embed"), k("select"), k("audio"), k("video"), k("map"),
+    k("math"), k("button"), k("dialog"),
+];
+priv const BLOCK: [u64; 23] = [
+    k("p"), k("div"), k("section"), k("article"), k("main"), k("header"), k("footer"), k("aside"), k("nav"),
+    k("figure"), k("figcaption"), k("address"), k("details"), k("summary"), k("dl"), k("dt"), k("dd"), k("form"),
+    k("fieldset"), k("center"), k("hgroup"), k("caption"), k("body"),
+];
+/// Classes Firecrawl's cleaner treats as page furniture (its EXCLUDE_NON_MAIN_TAGS).
+priv const FURNITURE: [u64; 26] = [
+    k("navbar"), k("footer"), k("bottom"), k("sidebar"), k("side"), k("aside"), k("modal"), k("modal-container"),
+    k("popup"), k("overlay"), k("ad"), k("ads"), k("advert"), k("lang-selector"), k("language"), k("social"),
+    k("social-media"), k("social-links"), k("menu"), k("navigation"), k("breadcrumbs"), k("share"), k("widget"),
+    k("cookie"), k("fc-decoration"), k("grecaptcha-badge"),
+];
+priv const FURNITURE_ID: [u64; 11] = [
+    k("footer"), k("sidebar"), k("modal"), k("ad"), k("language-selector"), k("social"), k("nav"), k("breadcrumbs"),
+    k("share"), k("widget"), k("cookie"),
+];
+/// Firecrawl's skip-link classes.
+priv const SKIP_LINK: [u64; 8] = [
+    k("skip-link"), k("skip-to-content"), k("skip-to-content-link"), k("skip-main-content"), k("sl-skip-link"),
+    k("md-skip"), k("vpskiplink"), k("mw-jump-link"),
+];
+priv const K_TOP: u64 = k("top");
+/// Class fragments that mark a tab panel or collapsible section.
+priv const PANEL_CLASS: [str; 5] = ["-tabs", "tabs-", "tab-content", "tabpanel", "collapsible"];
+
+@inline priv fn among(set: [u64], x: u64) -> bool {
+    for v in set { if v == x { return true } }
+    false
+}
+
+@inline priv fn is_block(t: u64) -> bool { t == K_DIV || t == K_P || t == K_HTML || among(BLOCK, t) }
+
+priv fn eq(a: [u8], b: str) -> bool {
+    let w: [u8] = b
+    std.bytes.eq(a, w)
+}
+
+/// One pass over a start tag's attribute text; the first of a repeated attribute wins.
+priv fn parse_attrs(h: [u8], from: u64, to: u64) -> Attrs {
+    let at = Attrs {}
+    let i = from
+    while i < to {
+        while i < to && (is_ws(h[i]) || h[i] == '/') { i += 1 }
+        let ns = i
+        while i < to && !is_ws(h[i]) && h[i] != '=' && h[i] != '/' { i += 1 }
+        let ne = i
+        while i < to && is_ws(h[i]) { i += 1 }
+        let v = Span { s: i, e: i, on: true }
+        if i < to && h[i] == '=' {
+            i += 1
+            while i < to && is_ws(h[i]) { i += 1 }
+            if i < to && (h[i] == '"' || h[i] == '\'') {
+                v.s = i + 1
+                v.e = std.bytes.find_byte(h, i + 1, to, h[i])
+                i = if v.e < to { v.e + 1 } else { to }
+            } else {
+                v.s = i
+                while i < to && !is_ws(h[i]) { i += 1 }
+                v.e = i
+            }
+        }
+        let len = ne - ns
+        if len >= 2 && len <= 11 {
+            let c = lower_byte(h[ns])
+            if c == 'h' {
+                if len == 4 && !at.href.on && key(h, ns, ne) == k("href") { at.href = v }
+                else if len == 6 && key(h, ns, ne) == k("hidden") { at.hidden = true }
+            } else if c == 'c' {
+                if len == 5 && !at.class.on && key(h, ns, ne) == k("class") { at.class = v }
+                else if len == 7 && !at.content.on && key(h, ns, ne) == k("content") { at.content = v }
+            } else if c == 'i' {
+                if len == 2 && !at.id.on && lower_byte(h[ns + 1]) == 'd' { at.id = v }
+            } else if c == 's' {
+                if len == 3 && !at.src.on && key(h, ns, ne) == k("src") { at.src = v }
+                else if len == 5 && !at.style.on && key(h, ns, ne) == k("style") { at.style = v }
+            } else if c == 'a' {
+                if len == 3 && !at.alt.on && key(h, ns, ne) == k("alt") { at.alt = v }
+                else if len == 10 && !at.label.on && key(h, ns, ne) == k("aria-label") { at.label = v }
+                else if len == 11 && !at.aria_hidden.on && key(h, ns, ne) == k("aria-hidden") { at.aria_hidden = v }
+            } else if c == 'r' {
+                if len == 4 && !at.role.on && key(h, ns, ne) == k("role") { at.role = v }
+            } else if c == 'n' {
+                if len == 4 && !at.name.on && key(h, ns, ne) == k("name") { at.name = v }
+            } else if c == 'p' {
+                if len == 8 && !at.property.on && key(h, ns, ne) == k("property") { at.property = v }
+            }
+        }
+        if i == ns { i += 1 }
+    }
+    at
+}
+
+priv fn named_entity(name: [u8]) -> u32 {
+    if name.len > 8 { return 0 }
+    let x: u64 = 0
+    for i in 0..name.len { x = x | (name[i].to_u64() << (i * 8)) }
+    if x == k("amp") { return '&' }
+    if x == k("lt") { return '<' }
+    if x == k("gt") { return '>' }
+    if x == k("quot") { return '"' }
+    if x == k("apos") { return '\'' }
+    if x == k("nbsp") { return ' ' }
+    if x == k("mdash") { return 0x2014 }
+    if x == k("ndash") { return 0x2013 }
+    if x == k("hellip") { return 0x2026 }
+    if x == k("copy") { return 0xa9 }
+    if x == k("reg") { return 0xae }
+    if x == k("trade") { return 0x2122 }
+    if x == k("rsquo") { return 0x2019 }
+    if x == k("lsquo") { return 0x2018 }
+    if x == k("rdquo") { return 0x201d }
+    if x == k("ldquo") { return 0x201c }
+    if x == k("laquo") { return 0xab }
+    if x == k("raquo") { return 0xbb }
+    if x == k("middot") { return 0xb7 }
+    if x == k("bull") { return 0x2022 }
+    if x == k("times") { return 0xd7 }
+    if x == k("rarr") { return 0x2192 }
+    if x == k("larr") { return 0x2190 }
+    if x == k("euro") { return 0x20ac }
+    if x == k("pound") { return 0xa3 }
+    if x == k("deg") { return 0xb0 }
+    if x == k("zwj") || x == k("zwnj") || x == k("shy") { return 0x200b }
+    0
+}
+
+priv fn parse_num(s: [u8], hex: bool) -> u32 {
+    let v: u64 = 0
+    for i in 0..s.len {
+        let b = s[i]
+        let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if hex && b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+            else if hex && b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
+            else { return 0 }
+        v = v * (if hex { 16 } else { 10 }) + d
+        if v > 0x10ffff { return 0 }
+    }
+    v.to_u32()
+}
+
+/// Appends `h[s..e]` with the character references this scanner knows decoded; others pass through.
+priv fn push_decoded(mut out: std.bytes.Bytes, h: [u8], s: u64, e: u64) {
+    let i = s
+    let run = s
+    while true {
+        i = std.bytes.find_byte(h, i, e, '&')
+        if i >= e { break }
+        let j = i + 1
+        while j < e && j < i + 12 && h[j] != ';' && h[j] != '&' && !is_ws(h[j]) { j += 1 }
+        if j < e && h[j] == ';' && j > i + 1 {
+            let body = h[(i + 1)..j]
+            let cp: u32 = if body[0] == '#' {
+                if body.len > 1 && (body[1] == 'x' || body[1] == 'X') { parse_num(body[2..], true) } else { parse_num(body[1..], false) }
+            } else { named_entity(body) }
+            if cp != 0 {
+                out.push_bytes(h[run..i])
+                if cp != 0x200b {
+                    if std.text.Char.check(cp) is .Some(_) { let _ = out.push_scalar(cp) } else { out.push_str("\u{fffd}") }
+                }
+                i = j + 1
+                run = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push_bytes(h[run..e])
+}
+
+priv fn text_of(move b: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str_lossy(move b) }
+
+/// `s` with character references decoded.
+pub fn decode_entities(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    push_decoded(mut b, s, 0, s.len())
+    text_of(move b)
+}
+
+/// The value of attribute `want` in a start tag's attribute text, entity-decoded.
+priv fn value(h: [u8], v: Span) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.e - v.s)
+    push_decoded(mut b, h, v.s, v.e)
+    text_of(move b)
+}
+
+/// Whether every byte of `v[from..]` survives URL serialisation unchanged and no segment starts
+/// with a dot (or an escaped one), so the URL can be joined by copying.
+priv fn is_plain_url(v: [u8], from: u64) -> bool {
+    let prev: u8 = 0
+    for i in from..v.len {
+        let b = v[i]
+        let ok = is_alpha(b) || (b >= '/' && b <= ';') || b == '-' || b == '.' || b == '_' || b == '=' || b == '?' || b == '&'
+            || b == '#' || b == '%' || b == '~' || b == '+' || b == ',' || b == '@' || b == '!' || b == '$'
+            || b == '(' || b == ')' || b == '*'
+        if !ok { return false }
+        if prev == '/' && (b == '.' || (b == '%' && i + 1 < v.len && v[i + 1] == '2')) { return false }
+        prev = b
+    }
+    true
+}
+
+/// The end of a plain lowercase ASCII host starting at `from`, or 0 when it needs the URL parser.
+priv fn plain_host_end(v: [u8], from: u64) -> u64 {
+    let i = from
+    let label = from
+    while i < v.len && v[i] != '/' {
+        let b = v[i]
+        if b == '.' {
+            if i == label { return 0 }
+            label = i + 1
+        } else if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return 0 }
+        else if i == label && b == 'x' && i + 1 < v.len && v[i + 1] == 'n' { return 0 }
+        i += 1
+    }
+    if i == from || i == label || !(v[label] >= 'a' && v[label] <= 'z') { return 0 }
+    i
+}
+
+/// Appends `href` resolved against the page; false (and nothing appended) when it is not a page
+/// link. The common shapes are joined by copying, everything else goes through `std.url`.
+priv fn push_abs(mut out: std.bytes.Bytes, c: Conv, raw: [u8]) -> bool {
+    let v = std.bytes.trim_ascii(raw)
+    if v.len == 0 || std.bytes.starts_with(v, "javascript:") || std.bytes.starts_with(v, "mailto:") || std.bytes.starts_with(v, "data:") { return false }
+    if c.origin.len() > 0 {
+        if v[0] == '/' {
+            if !(v.len > 1 && v[1] == '/') && is_plain_url(v, 0) {
+                out.push_str(c.origin)
+                out.push_bytes(v)
+                return true
+            }
+        } else if v[0] == '#' {
+            if is_plain_url(v, 0) {
+                let b: [u8] = c.base
+                out.push_bytes(b[..std.bytes.find_byte(b, 0, b.len, '#')])
+                out.push_bytes(v)
+                return true
+            }
+        } else if std.bytes.starts_with(v, "https://") || std.bytes.starts_with(v, "http://") {
+            let hs: u64 = if v[4] == 's' { 8 } else { 7 }
+            let he = plain_host_end(v, hs)
+            if he > 0 && is_plain_url(v, he) {
+                out.push_bytes(v)
+                if he == v.len { out.push_byte('/') }
+                return true
+            }
+        } else if is_alpha(v[0]) && c.dir.len() > 0 && is_plain_url(v, 0) {
+            let colon = std.bytes.find_byte(v, 0, v.len, ':')
+            if colon >= v.len {
+                out.push_str(c.dir)
+                out.push_bytes(v)
+                return true
+            }
+        }
+    }
+    let t = std.text.from_utf8_lossy(v)
+    let u = std.url.resolve(c.base, t) catch { std.Malformed { .. } => return false }
+    out.push_str(u.href())
+    true
+}
+
+priv fn push_abs_attr(mut out: std.bytes.Bytes, c: Conv, h: [u8], v: Span) -> bool {
+    if !v.on { return false }
+    if std.bytes.find_byte(h, v.s, v.e, '&') >= v.e { return push_abs(mut out, c, h[v.s..v.e]) }
+    let t = std.bytes.Bytes.new()
+    push_decoded(mut t, h, v.s, v.e)
+    push_abs(mut out, c, t.view_of())
+}
+
+/// Sets the page URL links resolve against.
+priv fn set_base(mut c: Conv, u: str) {
+    c.base = u.clone()
+    c.origin = ""
+    c.dir = ""
+    let p = std.url.parse(u) catch { std.Malformed { .. } => return }
+    if !(u.starts_with("https://") || u.starts_with("http://")) { return }
+    c.base = p.href()
+    c.origin = p.origin()
+    let b: [u8] = c.base
+    let end = std.bytes.find_byte2(b, 0, b.len, '?', '#')
+    let i = end
+    while i > 0 && b[i - 1] != '/' { i -= 1 }
+    if i > 8 { c.dir = c.base[..i].clone() }
+}
+
+@inline priv fn last(b: std.bytes.Bytes) -> u8 { if b.len() == 0 { 0 } else { b.byte(b.len() - 1) } }
+
+priv fn newline(mut c: Conv) {
+    if c.in_cell > 0 {
+        if last(c.out) != ' ' { c.out.push_byte(' ') }
+        return
+    }
+    c.out.push_byte('\n')
+    for _ in 0..c.quote { c.out.push_str("> ") }
+    c.pending_space = false
+}
+
+priv fn block_break(mut c: Conv) {
+    if c.item_start || c.out.len() == 0 { return }
+    newline(mut c)
+    newline(mut c)
+}
+
+@inline priv fn emit(mut c: Conv, t: [u8]) {
+    if c.pending_space {
+        let l = last(c.out)
+        if l != 0 && l != ' ' && l != '\n' && l != '[' { c.out.push_byte(' ') }
+        c.pending_space = false
+    }
+    c.out.push_bytes(t)
+    c.item_start = false
+}
+
+/// Text with whitespace collapsed. Words a single space apart are copied together.
+priv fn words(mut c: Conv, h: [u8], s: u64, e: u64) {
+    let i = s
+    while i < e {
+        if is_ws(h[i]) {
+            c.pending_space = true
+            i += 1
+            continue
+        }
+        let w = i
+        while true {
+            while i < e && !is_ws(h[i]) { i += 1 }
+            if i + 1 < e && h[i] == ' ' && !is_ws(h[i + 1]) && h[i - 1] != '[' { i += 1 } else { break }
+        }
+        emit(mut c, h[w..i])
+    }
+}
+
+priv fn on_text(mut c: Conv, h: [u8], s: u64, e: u64) {
+    if c.skip_depth > 0 {
+        if c.skip_by_class {
+            let a = s
+            while a < e && is_ws(h[a]) { a += 1 }
+            c.dropped += e - a
+        }
+        return
+    }
+    if c.pre > 0 {
+        push_decoded(mut c.out, h, s, e)
+        return
+    }
+    if std.bytes.find_byte(h, s, e, '&') >= e {
+        words(mut c, h, s, e)
+        return
+    }
+    let t = std.bytes.Bytes.with_capacity(e - s)
+    push_decoded(mut t, h, s, e)
+    words(mut c, t.view_of(), 0, t.len())
+}
+
+/// Page furniture by tag, role or label, by the rules of Firecrawl's cleaner.
+priv fn is_chrome(c: Conv, h: [u8], t: u64, at: Attrs) -> bool {
+    if !c.main_only { return false }
+    if t == K_NAV || t == K_FOOTER || t == K_ASIDE { return true }
+    if t == K_HEADER && c.in_main == 0 { return true }
+    if is_root(t) { return false }
+    if at.role.on {
+        let r = h[at.role.s..at.role.e]
+        if eq(r, "navigation") || eq(r, "banner") || eq(r, "contentinfo") { return true }
+    }
+    at.label.on && at.label.e - at.label.s == 14 && key(h, at.label.s, at.label.e) == k("cookie consent")
+}
+
+@inline priv fn is_root(t: u64) -> bool { t == K_HTML || t == K_BODY || t == K_MAIN || t == K_ARTICLE }
+
+/// Page furniture by id or class, by the same rules.
+priv fn is_furniture(c: Conv, h: [u8], t: u64, at: Attrs) -> bool {
+    if !c.main_only || !c.class_rules || is_root(t) { return false }
+    if at.id.on {
+        let id = key(h, at.id.s, at.id.e)
+        if id == K_MAIN { return false }
+        if (id == K_HEADER && c.in_main == 0) || among(FURNITURE_ID, id) { return true }
+    }
+    if !at.class.on { return false }
+    let i = at.class.s
+    while i < at.class.e {
+        while i < at.class.e && is_ws(h[i]) { i += 1 }
+        let s = i
+        while i < at.class.e && !is_ws(h[i]) { i += 1 }
+        if i - s < 2 || i - s > 16 { continue }
+        let x = key(h, s, i)
+        if c.in_main == 0 && (x == K_HEADER || x == K_TOP) { return true }
+        if among(FURNITURE, x) { return true }
+    }
+    false
+}
+
+/// An in-page link carrying one of Firecrawl's skip-link classes, in any language.
+priv fn is_skip_link(h: [u8], at: Attrs) -> bool {
+    if !at.href.on || !at.class.on || at.href.e == at.href.s || h[at.href.s] != '#' { return false }
+    let i = at.class.s
+    while i < at.class.e {
+        while i < at.class.e && is_ws(h[i]) { i += 1 }
+        let s = i
+        while i < at.class.e && !is_ws(h[i]) { i += 1 }
+        if i > s && among(SKIP_LINK, key(h, s, i)) { return true }
+    }
+    false
+}
+
+/// Whether an inline style hides the element: `display: none` or `visibility: hidden`.
+priv fn style_hides(h: [u8], v: Span) -> bool {
+    let i = v.s
+    while i < v.e {
+        let end = std.bytes.find_byte(h, i, v.e, ';')
+        let colon = std.bytes.find_byte(h, i, end, ':')
+        while i < colon && is_ws(h[i]) { i += 1 }
+        let ne = colon
+        while ne > i && is_ws(h[ne - 1]) { ne -= 1 }
+        let vs = std.num.min(colon + 1, end)
+        while vs < end && is_ws(h[vs]) { vs += 1 }
+        let ve = vs
+        while ve < end && !is_ws(h[ve]) && h[ve] != '!' { ve += 1 }
+        if ne - i == 7 && ve - vs == 4 && key(h, i, ne) == k("display") && key(h, vs, ve) == k("none") { return true }
+        if ne - i == 10 && ve - vs == 6 && key(h, i, ne) == k("visibility") && key(h, vs, ve) == k("hidden") { return true }
+        i = end + 1
+    }
+    false
+}
+
+/// Whether the element `t` whose content starts at `from` holds a pre, code or math element.
+priv fn holds_code(mut c: Conv, h: [u8], t: u64, from: u64) -> bool {
+    let to = std.num.min(h.len, from + c.peek)
+    let depth: u64 = 1
+    let found = false
+    let i = from
+    while i < to {
+        i = std.bytes.find_byte(h, i, to, '<')
+        if i + 1 >= to { break }
+        let closing = h[i + 1] == '/'
+        let s = if closing { i + 2 } else { i + 1 }
+        let e = s
+        while e < to && is_name_byte(h[e]) { e += 1 }
+        let x = key(h, s, e)
+        if closing {
+            if x == t { depth -= 1; if depth == 0 { break } }
+        } else if x == t {
+            depth += 1
+        } else if x == K_PRE || x == K_CODE || x == K_MATH {
+            found = true
+            break
+        }
+        i = std.num.max(e, i + 1)
+    }
+    c.peek -= std.num.min(c.peek, std.num.min(i, to) - from)
+    found
+}
+
+/// A tab panel or collapsible section: hidden until clicked, but still content.
+priv fn is_panel(h: [u8], t: u64, at: Attrs) -> bool {
+    if t == K_DETAILS || (at.role.on && eq(h[at.role.s..at.role.e], "tabpanel")) { return true }
+    if !at.class.on { return false }
+    let v = h[at.class.s..at.class.e]
+    for word in PANEL_CLASS {
+        let w: [u8] = word
+        if std.bytes.find(v, 0, v.len, w) < v.len { return true }
+    }
+    false
+}
+
+/// Hidden by attribute or inline style, and not something Firecrawl's cleaner keeps anyway.
+priv fn is_hidden(mut c: Conv, h: [u8], t: u64, at: Attrs) -> bool {
+    let off = at.hidden || (at.aria_hidden.on && eq(h[at.aria_hidden.s..at.aria_hidden.e], "true"))
+        || (at.style.on && style_hides(h, at.style))
+    if !off || c.pre > 0 { return false }
+    if t == K_PRE || t == K_CODE || is_panel(h, t, at) { return false }
+    // React streams late content into hidden divs with ids like S:0 and moves it into place.
+    if at.id.on && at.id.e > at.id.s + 2 && h[at.id.s] == 'S' && h[at.id.s + 1] == ':' { return false }
+    among(VOID, t) || among(SKIPPED, t) || !holds_code(mut c, h, t, at.after)
+}
+
+priv fn open_tag(mut c: Conv, h: [u8], t: u64, at: Attrs) {
+    if t == K_A && c.want_links {
+        let u = std.bytes.Bytes.new()
+        if push_abs_attr(mut u, c, h, at.href) { c.links.push(text_of(move u)) }
+    }
+    if t == K_META {
+        let which = if at.name.on { at.name } else { at.property }
+        if which.on && c.description.len() == 0 {
+            let x = key(h, which.s, which.e)
+            if x == k("description") || x == k("og:description") { c.description = if at.content.on { value(h, at.content) } else { "" } }
+        }
+        return
+    }
+    if t == K_BASE {
+        let u = std.bytes.Bytes.new()
+        if push_abs_attr(mut u, c, h, at.href) { set_base(mut c, text_of(move u)) }
+        return
+    }
+    if c.skip_depth > 0 {
+        if t == c.skip && !among(VOID, t) { c.skip_depth += 1 }
+        return
+    }
+    let gone = is_hidden(mut c, h, t, at) || among(SKIPPED, t) || is_chrome(c, h, t, at) || (t == K_A && is_skip_link(h, at))
+    if gone || is_furniture(c, h, t, at) {
+        if !among(VOID, t) {
+            c.skip = t
+            c.skip_by_class = !gone
+            c.skip_depth = 1
+        }
+        return
+    }
+    if t == K_SPAN { return }
+    if t == K_MAIN || t == K_ARTICLE { c.in_main += 1 }
+    if t >= K_H1 && t <= K_H6 && (t & 0xff) == 'h' {
+        block_break(mut c)
+        for _ in 0..((t >> 8) - 48) { c.out.push_byte('#') }
+        c.out.push_byte(' ')
+        c.pending_space = false
+        return
+    }
+    if c.pre > 0 {
+        if t == K_PRE { c.pre += 1 }
+        if t == K_BR { c.out.push_byte('\n') }
+        return
+    }
+    if t == K_DIV || t == K_P { block_break(mut c); return }
+    if t == K_A {
+        emit(mut c, "[")
+        c.href_starts.push(c.hrefs.len())
+        let hrefs = std.mem.replace<std.bytes.Bytes>(mut c.hrefs, std.bytes.Bytes.new())
+        let _ = push_abs_attr(mut hrefs, c, h, at.href)
+        c.hrefs = move hrefs
+        c.link_starts.push(c.out.len())
+        return
+    }
+    if t == K_LI {
+        c.item_start = false
+        newline(mut c)
+        let depth = c.lists.len()
+        for _ in 1..depth { c.out.push_str("  ") }
+        if depth > 0 && c.lists[depth - 1] > 0 {
+            let x = c.lists[depth - 1]
+            c.out.push_u64(x)
+            c.out.push_str(". ")
+            c.lists[depth - 1] = x + 1
+        } else {
+            c.out.push_str("- ")
+        }
+        c.item_start = true
+        return
+    }
+    if t == K_CODE || t == K_KBD || t == K_SAMP { emit(mut c, "`"); return }
+    if t == K_STRONG || t == K_B { emit(mut c, "**"); return }
+    if t == K_EM || t == K_I { emit(mut c, "*"); return }
+    if t == K_TD || t == K_TH {
+        c.in_cell += 1
+        c.pending_space = true
+        return
+    }
+    if t == K_TR {
+        c.row_cells = 0
+        newline(mut c)
+        c.out.push_byte('|')
+        return
+    }
+    if t == K_UL || t == K_OL {
+        if c.lists.len() == 0 { block_break(mut c) }
+        c.lists.push(if t == K_OL { 1 } else { 0 })
+        return
+    }
+    if t == K_IMG {
+        let u = std.bytes.Bytes.new()
+        if push_abs_attr(mut u, c, h, at.src) {
+            let alt = if at.alt.on { value(h, at.alt).trim().replace("\n", " ") } else { "" }
+            emit(mut c, "![")
+            c.out.push_str(alt)
+            c.out.push_str("](")
+            c.out.push_bytes(u.view_of())
+            c.out.push_byte(')')
+        }
+        return
+    }
+    if t == K_PRE {
+        block_break(mut c)
+        c.out.push_str("```")
+        newline(mut c)
+        c.pre = 1
+        return
+    }
+    if t == K_BR { newline(mut c); return }
+    if t == K_HR {
+        block_break(mut c)
+        c.out.push_str("---")
+        block_break(mut c)
+        return
+    }
+    if t == K_BLOCKQUOTE {
+        block_break(mut c)
+        c.quote += 1
+        c.out.push_str("> ")
+        return
+    }
+    if t == K_TABLE {
+        block_break(mut c)
+        c.rows = 0
+        return
+    }
+    if is_block(t) { block_break(mut c) }
+}
+
+/// Whether link text opens with "skip to" or "jump to", emphasis marks aside.
+priv fn says_skip(o: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to && (o[i] == '*' || is_ws(o[i])) { i += 1 }
+    if i >= to { return false }
+    let want: [u8] = if lower_byte(o[i]) == 's' { "skip to" } else { "jump to" }
+    let j: u64 = 0
+    while i < to && j < want.len {
+        if o[i] != '*' {
+            if lower_byte(o[i]) != want[j] { return false }
+            j += 1
+        }
+        i += 1
+    }
+    j == want.len
+}
+
+priv fn close_link(mut c: Conv) {
+    if c.link_starts.len() == 0 { return }
+    let start = c.link_starts.pop() ?? 0
+    let hs = c.href_starts.pop() ?? 0
+    let base: [u8] = c.base
+    let href = c.hrefs.view_range(hs, c.hrefs.len())
+    let same_page = href.len > base.len && std.bytes.starts_with(href, base) && href[base.len] == '#'
+    let o = c.out.view_of()
+    let s = start
+    let e = o.len
+    while s < e && std.text.is_ascii_space(o[s]) { s += 1 }
+    while e > s && std.text.is_ascii_space(o[e - 1]) { e -= 1 }
+    let inert = href.len == 0 || same_page
+    if s == e || (inert && says_skip(o, s, e)) {
+        c.out.truncate(start - 1)
+    } else if inert {
+        c.out.copy_within(start - 1, s, e - s)
+        c.out.truncate(start - 1 + e - s)
+    } else {
+        if s > start { c.out.copy_within(start, s, e - s) }
+        c.out.truncate(start + e - s)
+        c.out.push_str("](")
+        c.out.push_bytes(href)
+        c.out.push_byte(')')
+    }
+    c.hrefs.truncate(hs)
+}
+
+priv fn close_tag(mut c: Conv, t: u64) {
+    if c.skip_depth > 0 {
+        if t == c.skip { c.skip_depth -= 1 }
+        return
+    }
+    if t == K_SPAN { return }
+    if t == K_MAIN || t == K_ARTICLE {
+        if c.in_main > 0 { c.in_main -= 1 }
+    }
+    if c.pre > 0 {
+        if t == K_PRE {
+            c.pre -= 1
+            if c.pre == 0 {
+                if last(c.out) != '\n' { c.out.push_byte('\n') }
+                c.out.push_str("```")
+                block_break(mut c)
+            }
+        }
+        return
+    }
+    if t == K_DIV || t == K_P || (t >= K_H1 && t <= K_H6 && (t & 0xff) == 'h') { block_break(mut c); return }
+    if t == K_A { close_link(mut c); return }
+    if t == K_LI { return }
+    if t == K_CODE || t == K_KBD || t == K_SAMP { c.out.push_byte('`'); return }
+    if t == K_STRONG || t == K_B { c.out.push_str("**"); return }
+    if t == K_EM || t == K_I { c.out.push_byte('*'); return }
+    if t == K_TD || t == K_TH {
+        if c.in_cell > 0 { c.in_cell -= 1 }
+        if last(c.out) != ' ' { c.out.push_byte(' ') }
+        c.out.push_byte('|')
+        c.row_cells += 1
+        c.pending_space = false
+        return
+    }
+    if t == K_TR {
+        if c.rows == 0 && c.row_cells > 0 {
+            newline(mut c)
+            c.out.push_byte('|')
+            for _ in 0..c.row_cells { c.out.push_str(" --- |") }
+        }
+        c.rows += 1
+        return
+    }
+    if t == K_UL || t == K_OL {
+        let _ = c.lists.pop() ?? 0
+        c.item_start = false
+        if c.lists.len() == 0 { block_break(mut c) }
+        return
+    }
+    if t == K_BLOCKQUOTE {
+        if c.quote > 0 { c.quote -= 1 }
+        block_break(mut c)
+        return
+    }
+    if t == K_TABLE || is_block(t) { block_break(mut c) }
+}
+
+priv fn collapse_ws(s: str) -> str {
+    let out = ""
+    let parts = s.split(" ")
+    for p in parts {
+        let t = p.trim()
+        if t.len() > 0 {
+            if out.len() > 0 { out.push(" ") }
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// The `</name` that closes raw text starting at `from`, or the end of the document.
+priv fn raw_end(h: [u8], t: u64, len: u64, from: u64) -> u64 {
+    let i = from
+    while true {
+        i = std.bytes.find(h, i, h.len, "</")
+        if i + 2 + len > h.len { return h.len }
+        if key(h, i + 2, i + 2 + len) == t { return i }
+        i += 2
+    }
+    h.len
+}
+
+/// Scans one markup construct starting at `<` and returns the index after it.
+priv fn on_markup(mut c: Conv, h: [u8], at: u64) -> u64 {
+    let n = h.len
+    let b1 = h[at + 1]
+    if b1 == '!' && at + 4 <= n && h[at + 2] == '-' && h[at + 3] == '-' {
+        let e = std.bytes.find(h, at + 4, n, "-->")
+        return if e >= n { n } else { e + 3 }
+    }
+    if b1 == '!' || b1 == '?' {
+        let e = std.bytes.find_byte(h, at, n, '>')
+        return if e >= n { n } else { e + 1 }
+    }
+    let closing = b1 == '/'
+    let s = if closing { at + 2 } else { at + 1 }
+    let i = s
+    while i < n && is_name_byte(h[i]) { i += 1 }
+    let t = key(h, s, i)
+    let len = i - s
+    if closing {
+        close_tag(mut c, t)
+        let e = if i < n && h[i] == '>' { i } else { std.bytes.find_byte(h, i, n, '>') }
+        return if e >= n { n } else { e + 1 }
+    }
+    let a = i
+    while i < n && h[i] != '>' {
+        i = std.bytes.find_byte3(h, i, n, '>', '"', '\'')
+        if i >= n || h[i] == '>' { break }
+        // A quote opens a value only after "=". Anywhere else it is a stray character.
+        let p = i - 1
+        while p > a && is_ws(h[p]) { p -= 1 }
+        if h[p] == '=' { i = std.bytes.find_byte(h, i + 1, n, h[i]) }
+        if i < n { i += 1 }
+    }
+    let after = if i >= n { n } else { i + 1 }
+    if len >= 3 && len <= 8 && among(RAW, t) {
+        let close = raw_end(h, t, len, after)
+        let in_head = c.skip_depth == 0 || c.skip == K_HEAD
+        if t == K_TITLE && c.title.len() == 0 && in_head {
+            c.title = collapse_ws(value(h, Span { s: after, e: close, on: true }).replace("\n", " ").replace("\t", " "))
+        }
+        if close >= n { return n }
+        let e = std.bytes.find_byte(h, close, n, '>')
+        return if e >= n { n } else { e + 1 }
+    }
+    let matters = c.skip_depth == 0 || t == K_META || t == K_BASE || (t == K_A && c.want_links)
+    let attrs = if a < i && matters { parse_attrs(h, a, i) } else { Attrs {} }
+    attrs.after = after
+    open_tag(mut c, h, t, attrs)
+    if i > a && h[i - 1] == '/' && c.skip_depth > 0 && c.skip == t && !among(VOID, t) { c.skip_depth -= 1 }
+    after
+}
+
+/// Trims line ends, folds runs of blank lines, and drops lines holding only a list or table mark.
+priv fn tidy(o: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(o.len + 1)
+    let blank = true
+    let i: u64 = 0
+    while i <= o.len {
+        let nl = std.bytes.find_byte(o, i, o.len, '\n')
+        let s = i
+        i = nl + 1
+        let e = nl
+        while e > s && is_ws(o[e - 1]) { e -= 1 }
+        let f = s
+        while f < e && std.text.is_ascii_space(o[f]) { f += 1 }
+        let empty = f >= e
+        if !empty && o[f] == '>' {
+            let j = f
+            while j < e && (o[j] == '>' || std.text.is_ascii_space(o[j])) { j += 1 }
+            empty = j >= e
+        }
+        if empty {
+            if !blank { out.push_byte('\n') }
+            blank = true
+            continue
+        }
+        if e - f == 1 && (o[f] == '-' || o[f] == '|') { continue }
+        out.push_bytes(o[s..e])
+        out.push_byte('\n')
+        blank = false
+    }
+    while out.len() > 0 && std.text.is_ascii_space(last(out)) { out.truncate(out.len() - 1) }
+    let lead: u64 = 0
+    while lead < out.len() && std.text.is_ascii_space(out.byte(lead)) { lead += 1 }
+    if lead > 0 { out.consume(lead) }
+    out
+}
+
+@derive(Copy) priv struct Block {
+    s: u64
+    e: u64
+    visible: u64 = 0
+    link_text: u64 = 0
+    links: u64 = 0
+    code: bool = false
+    prose: bool = false
+}
+
+/// Counts a markdown block's visible characters, characters inside link text, and links.
+priv fn measure(m: [u8], mut b: Block) {
+    let i = b.s
+    let depth: u64 = 0
+    let line_start = true
+    while i < b.e {
+        let ch = m[i]
+        if ch == '\n' { line_start = true; i += 1; continue }
+        if line_start && (ch == '-' || ch == '>') && i + 1 < b.e && m[i + 1] == ' ' { i += 2; line_start = false; continue }
+        line_start = false
+        if ch == '[' { depth += 1; i += 1; continue }
+        if ch == ']' && depth > 0 {
+            depth -= 1
+            if i + 1 < b.e && m[i + 1] == '(' {
+                let par: u64 = 0
+                let j = i + 1
+                while j < b.e {
+                    if m[j] == '(' { par += 1 }
+                    if m[j] == ')' { par -= 1; if par == 0 { break } }
+                    j += 1
+                }
+                if depth == 0 { b.links += 1 }
+                i = j + 1
+                continue
+            }
+            i += 1
+            continue
+        }
+        if is_ws(ch) || ch == '*' || ch == '`' || ch == '|' || ch == '!' { i += 1; continue }
+        b.visible += 1
+        if depth > 0 { b.link_text += 1 }
+        i += 1
+    }
+    let first = m[b.s]
+    let listish = first == '-' || first == '|' || first == '#' || (first >= '0' && first <= '9')
+    b.prose = !b.code && !listish && b.visible >= b.link_text + 60
+}
+
+priv fn split_blocks(m: [u8]) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let fence = false
+    let open = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i <= m.len {
+        let nl = std.bytes.find_byte(m, i, m.len, '\n')
+        let mark = nl - i >= 3 && m[i] == '`' && m[i + 1] == '`' && m[i + 2] == '`'
+        if mark { fence = !fence }
+        if nl == i && !fence {
+            if open { out.push(Block { s: from, e: i - 1, code: std.bytes.starts_with(m[from..], "```") }) }
+            open = false
+        } else if !open {
+            open = true
+            from = i
+        }
+        i = nl + 1
+    }
+    if open { out.push(Block { s: from, e: m.len, code: std.bytes.starts_with(m[from..], "```") }) }
+    out
+}
+
+/// Local's strip_edge_link_blocks on markdown: before the first and after the last paragraph of
+/// prose, drop short blocks that are nearly all short links, and a closing copyright line. A
+/// block introduced by a subheading stays, and pages without real prose are left alone. Only the
+/// blocks at the edges are measured on a page with enough prose.
+priv fn strip_edges(move md: std.bytes.Bytes) -> std.bytes.Bytes {
+    let m = md.view_of()
+    let bs = split_blocks(m)
+    let n = bs.len()
+    let first: u64 = 0
+    while first < n {
+        measure(m, mut bs[first])
+        if bs[first].prose { break }
+        first += 1
+    }
+    if first >= n { return md }
+    let tail = n - 1
+    while tail > first {
+        measure(m, mut bs[tail])
+        if bs[tail].prose { break }
+        tail -= 1
+    }
+    if tail == first { return md }
+    let chars = bs[first].visible - bs[first].link_text + bs[tail].visible - bs[tail].link_text
+    let x = first + 1
+    while x < tail && chars < 500 {
+        measure(m, mut bs[x])
+        if bs[x].prose { chars += bs[x].visible - bs[x].link_text }
+        x += 1
+    }
+    if chars < 500 { return md }
+    let out = std.bytes.Bytes.new()
+    let dropped = false
+    let kept: u64 = 0
+    for i in 0..n {
+        if i == first {
+            if !dropped && n - 1 == tail { return md }
+            if kept > 0 { out.push_str("\n\n") }
+            out.push_bytes(m[bs[first].s..bs[tail].e])
+            kept += 1
+        }
+        if i >= first && i <= tail { continue }
+        let b = bs[i]
+        let after_sub = i > 0 && std.bytes.starts_with(m[bs[i - 1].s..bs[i - 1].e], "##")
+        let drop = false
+        if !after_sub && !b.code && m[b.s] != '#' && b.visible > 0 {
+            let link_row = b.links >= 3 && b.visible <= 500 && b.link_text * 100 >= b.visible * 80
+                && b.link_text / b.links <= 30 && std.bytes.find(m, b.s, b.e, "![") >= b.e
+            let copyright = false
+            if i > tail && b.visible <= 200 && b.links <= 6 {
+                let low = std.text.lower(std.text.from_utf8_lossy(m[b.s..b.e]))
+                copyright = low.contains("\u{a9}") || low.contains("all rights reserved") || low.contains("(c) 20")
+            }
+            drop = link_row || copyright
+        }
+        if drop { dropped = true; continue }
+        if kept > 0 { out.push_str("\n\n") }
+        out.push_bytes(m[b.s..b.e])
+        kept += 1
+    }
+    out
+}
+
+pub fn strip_edge_link_blocks(md: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(md.len())
+    b.push_str(md)
+    text_of(strip_edges(move b))
+}
+
+/// Converts an HTML document to markdown, resolving links against `base`. `want_links` also
+/// collects every link on the page, furniture included, for a crawl to follow.
+pub fn convert(html: str, base: str, main_only: bool, want_links: bool) -> Page {
+    let c = run_pass(html, base, main_only, want_links, true)
+    // Local's rule for a page whose class names mislead: when the class and id rules dropped most
+    // of a long page's text, clean it again without them.
+    let kept = c.out.len()
+    if c.dropped + kept >= 2000 && kept * 100 < (c.dropped + kept) * 35 {
+        let again = run_pass(html, base, main_only, want_links, false)
+        if again.out.len() > kept { c = again }
+    }
+    let md = tidy(c.out.view_of())
+    if main_only { md = strip_edges(move md) }
+    Page { title: c.title, description: c.description, markdown: text_of(move md), links: c.links }
+}
+
+priv fn run_pass(html: str, base: str, main_only: bool, want_links: bool, class_rules: bool) -> Conv {
+    let h: [u8] = html
+    let n = h.len
+    let c = Conv { out: std.bytes.Bytes.with_capacity(n / 6 + 256), hrefs: std.bytes.Bytes.new(), main_only, want_links, class_rules, peek: n }
+    set_base(mut c, base)
+    let i: u64 = 0
+    let text_start: u64 = 0
+    while i < n {
+        i = std.bytes.find_byte(h, i, n, '<')
+        if i + 1 >= n { break }
+        let nb = h[i + 1]
+        if is_alpha(nb) || nb == '/' || nb == '!' || nb == '?' {
+            if i > text_start { on_text(mut c, h, text_start, i) }
+            i = on_markup(mut c, h, i)
+            text_start = i
+        } else {
+            i += 1
+        }
+    }
+    if n > text_start { on_text(mut c, h, text_start, n) }
+    c
+}
+
+pub fn to_markdown(html: str, base: str, main_only: bool) -> Page { convert(html, base, main_only, true) }

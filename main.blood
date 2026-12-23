@@ -1,0 +1,232 @@
+/// fcb: Firecrawl Local's scrape, crawl and map, rebuilt in Blood.
+namespace fcb
+
+priv const HELP: str = "fcb ${VERSION}: Firecrawl Local's scrape, crawl and map, rebuilt in Blood.
+
+usage:
+  fcb scrape <url>... [--markdown] [--full-page] [--timeout MS] [--public-only]
+  fcb crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--concurrency N]
+                  [--out DIR] [--ignore-robots] [--full-page] [--public-only]
+  fcb map <url> [--limit N] [--search TEXT] [--public-only]
+  fcb serve [--port 3002] [--allow-private]   POST /v2/scrape on 127.0.0.1
+
+Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried
+through Firecrawl cloud, as Firecrawl Local does. FIRECRAWL_CLOUD=off turns that off;
+FIRECRAWL_API_KEY uses your account instead of the keyless tier.
+"
+
+priv struct Args {
+    cmd: str = ""
+    targets: Vec<str> = []
+    markdown: bool = false
+    full: bool = false
+    public_only: bool = false
+    allow_private: bool = false
+    timeout_ms: u64 = 30_000
+    limit: u64 = 0
+    max_depth: u64 = 1000000
+    entire_domain: bool = false
+    concurrency: u64 = 8
+    out: str = ""
+    ignore_robots: bool = false
+    search: str = ""
+    repeat: u64 = 1
+    port: u16 = 3002
+    bad: str = ""
+}
+
+priv fn parse_args(argv: Vec<str>) -> Args {
+    let a = Args {}
+    let i: u64 = 0
+    while i < argv.len() {
+        let x = argv[i].clone()
+        let has_next = i + 1 < argv.len()
+        let next = if has_next { argv[i + 1].clone() } else { "" }
+        if (x == "--version" || x == "-V" || x == "--help" || x == "-h") && a.cmd.len() == 0 { a.cmd = x }
+        else if x == "--markdown" { a.markdown = true }
+        else if x == "--full-page" || x == "--full" { a.full = true }
+        else if x == "--public-only" { a.public_only = true }
+        else if x == "--allow-private" { a.allow_private = true }
+        else if x == "--entire-domain" { a.entire_domain = true }
+        else if x == "--ignore-robots" { a.ignore_robots = true }
+        else if x == "--json" { }
+        else if (x == "--timeout") && has_next { a.timeout_ms = std.num.parse_u64(next) ?? 30_000; i += 1 }
+        else if (x == "--limit" || x == "-l") && has_next { a.limit = std.num.parse_u64(next) ?? 0; i += 1 }
+        else if x == "--max-depth" && has_next { a.max_depth = std.num.parse_u64(next) ?? 1000000; i += 1 }
+        else if (x == "--concurrency" || x == "-c") && has_next { a.concurrency = std.num.parse_u64(next) ?? 8; i += 1 }
+        else if (x == "--out" || x == "-o") && has_next { a.out = next; i += 1 }
+        else if x == "--search" && has_next { a.search = next; i += 1 }
+        else if (x == "--port" || x == "-p") && has_next { a.port = (std.num.parse_u64(next) ?? 3002).to_u16(); i += 1 }
+        else if x == "--repeat" && has_next { a.repeat = std.num.parse_u64(next) ?? 1; i += 1 }
+        else if x.starts_with("-") && x != "-" { if a.bad.len() == 0 { a.bad = x } }
+        else if a.cmd.len() == 0 { a.cmd = x }
+        else { a.targets.push(x) }
+        i += 1
+    }
+    a
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) ?? ()
+}
+
+pub fn envelope(s: Scraped) -> str {
+    if s.ok {
+        let out = "{\"success\":true,\"data\":"
+        if s.warning.len() > 0 {
+            let d = s.data_json.trim()
+            out.push(d[..(d.len() - 1)])
+            out.push(",\"blocked\":true,\"warning\":")
+            out.push(std.json.encode(s.warning))
+            out.push("}")
+        } else {
+            out.push(s.data_json)
+        }
+        out.push("}")
+        return out
+    }
+    let out = "{\"success\":false,\"url\":"
+    out.push(std.json.encode(s.url))
+    out.push(",\"code\":")
+    out.push(std.json.encode(s.code))
+    out.push(",\"error\":")
+    out.push(std.json.encode(s.error))
+    out.push("}")
+    out
+}
+
+priv fn cmd_scrape(a: Args) -> u8 needs { Web, std.sys.Stdio, std.sys.Env } {
+    let cloud = cloud_cfg()
+    let failed = false
+    let parts: Vec<str> = []
+    for u in a.targets {
+        let s = scrape_url(u, !a.full, a.timeout_ms, cloud)
+        if !s.ok { failed = true }
+        if a.markdown {
+            if s.warning.len() > 0 { std.sys.Stdio.eprintln("warning: ${s.warning}") }
+            if s.ok { say(s.markdown); say("\n\n") } else { std.sys.Stdio.eprintln(s.error) }
+        } else {
+            parts.push(envelope(s))
+        }
+    }
+    if !a.markdown {
+        if parts.len() == 1 { say(parts[0]) } else {
+            say("[")
+            for k in 0..parts.len() {
+                if k > 0 { say(",") }
+                say(parts[k])
+            }
+            say("]")
+        }
+        say("\n")
+    }
+    if failed { 1 } else { 0 }
+}
+
+priv fn cmd_map(a: Args) -> u8 needs { Web, std.sys.Stdio } {
+    let limit = if a.limit == 0 { 5000 } else { a.limit }
+    let links = map_site(a.targets[0], limit, a.search)
+    say("{\"success\":true,\"links\":[")
+    for k in 0..links.len() {
+        if k > 0 { say(",") }
+        say(std.json.encode(links[k]))
+    }
+    say("]}\n")
+    0
+}
+
+priv fn cmd_crawl(a: Args) -> u8 needs { Web, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let o = CrawlOpts {
+        limit: if a.limit == 0 { 100 } else { a.limit },
+        max_depth: a.max_depth,
+        entire_domain: a.entire_domain,
+        concurrency: std.num.min(std.num.max(a.concurrency, 1), 64),
+        ignore_robots: a.ignore_robots,
+        main_only: !a.full,
+        want_json: a.out.len() == 0,
+    }
+    let t0 = std.sys.Clock.now()
+    let res = crawl_site(a.targets[0], o)
+    let ms = (std.sys.Clock.now() - t0) / 1_000_000
+    let cs = (ms % 1000) / 10
+    let secs = if cs < 10 { "${ms / 1000}.0$cs" } else { "${ms / 1000}.$cs" }
+    if a.out.len() > 0 {
+        std.sys.Fs.make_dir_all(a.out) catch { e => { std.sys.Stdio.eprintln("${a.out}: ${std.text.show(e)}"); return 1 } }
+        let slots: Vec<u64> = []
+        for k in 0..res.pages.len() { slots.push(k) }
+        let index = std.tasks.par_map_dynamic(slots, 16) { k =>
+            let p = res.pages[k]
+            let name = file_name_for(p.url, k)
+            let body = "---\nurl: ${std.json.encode(one_line(p.url))}\ntitle: ${std.json.encode(one_line(p.title))}\n---\n\n${p.markdown}\n"
+            let failed = ""
+            std.sys.Fs.write_atomic("${a.out}/$name", std.bytes.of_str(body)) catch { e => failed = "$name: ${std.text.show(e)}" }
+            if failed.len() > 0 { "!$failed" } else { "$name\t${one_line(p.url)}\t${one_line(p.title)}" }
+        }
+        for line in index { if line.starts_with("!") { std.sys.Stdio.eprintln(line[1..]); return 1 } }
+        std.sys.Stdio.eprintln("${res.pages.len()} pages in ${secs}s, ${res.errors.len()} errors, ${res.robots_blocked.len()} skipped by robots.txt, saved to ${a.out}")
+        for line in index { say(line); say("\n") }
+        return 0
+    }
+    say("{\"success\":true,\"status\":\"completed\",\"total\":${res.pages.len()},\"completed\":${res.pages.len()},\"creditsUsed\":0,\"elapsedSeconds\":${secs},\"errors\":[")
+    for k in 0..res.errors.len() {
+        if k > 0 { say(",") }
+        say(std.json.encode(res.errors[k]))
+    }
+    say("],\"robotsBlocked\":[")
+    for k in 0..res.robots_blocked.len() {
+        if k > 0 { say(",") }
+        say(std.json.encode(res.robots_blocked[k]))
+    }
+    say("],\"data\":[")
+    for k in 0..res.pages.len() {
+        if k > 0 { say(",") }
+        say(with_source(res.pages[k].json, "local"))
+    }
+    say("]}\n")
+    0
+}
+
+/// `fcb file <path> <base-url> [--full-page] [--repeat N]`: converts a saved page, for benchmarks.
+priv fn cmd_file(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if a.targets.len() < 2 { say(HELP); return 2 }
+    let bytes = std.sys.Fs.read(a.targets[0]) catch { _ => { std.sys.Stdio.eprintln("cannot read ${a.targets[0]}"); return 1 } }
+    let html = std.text.from_utf8_lossy(bytes.view_of())
+    let md = ""
+    for _ in 0..a.repeat { md = to_markdown(html, a.targets[1], !a.full).markdown }
+    say(md)
+    say("\n")
+    0
+}
+
+priv fn run(a: Args) -> u8 needs { Web, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    if a.cmd == "--version" || a.cmd == "version" { say("fcb ${VERSION}\n"); return 0 }
+    if a.cmd.len() == 0 || a.cmd == "help" || a.cmd == "--help" || a.cmd == "-h" { say(HELP); return 0 }
+    if a.bad.len() > 0 { std.sys.Stdio.eprintln("unknown flag ${a.bad}"); say(HELP); return 2 }
+    if a.targets.len() == 0 && a.cmd != "serve" { say(HELP); return 2 }
+    if a.cmd == "scrape" { return cmd_scrape(a) }
+    if a.cmd == "crawl" { return cmd_crawl(a) }
+    if a.cmd == "map" { return cmd_map(a) }
+    if a.cmd == "file" { return cmd_file(a) }
+    if a.cmd == "serve" { return cmd_serve(a.port) }
+    std.sys.Stdio.eprintln("unknown command ${a.cmd}")
+    say(HELP)
+    2
+}
+
+/// As in Local, private networks are open to the command line unless --public-only and closed to
+/// `serve` callers unless --allow-private; link-local and metadata addresses never open.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let a = parse_args(argv)
+        let cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(if a.cmd == "serve" { a.allow_private } else { !a.public_only })
+            .with_max_idle_per_host(64)
+        let keychain = (std.os.env("FCB_KEYCHAIN") catch { _ => "" }) == "1"
+        provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, http.Client.Reactor(cfg), Direct } {
+            if keychain || !(std.os.target() is .MacOs) { return run(a) }
+            provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter } { run(a) }
+        }
+    }
+}

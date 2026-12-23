@@ -1,0 +1,131 @@
+/// One page: fetch, convert, and hand refused pages to Firecrawl cloud.
+namespace fcb
+
+@derive(std.Json)
+pub struct Meta {
+    title: str
+    description: str
+    sourceURL: str
+    url: str
+    statusCode: u64
+    contentType: str
+}
+
+@derive(std.Json)
+pub struct Doc {
+    markdown: str
+    metadata: Meta
+}
+
+pub struct Scraped {
+    pub ok: bool = false
+    pub data_json: str = ""
+    pub markdown: str = ""
+    pub title: str = ""
+    pub url: str = ""
+    pub source: str = ""
+    pub warning: str = ""
+    pub code: str = ""
+    pub error: str = ""
+}
+
+/// Signs that a short page is a bot check or a refusal, not content (Local's list).
+pub fn looks_like_bot_check(md: str) -> bool {
+    if md.len() > 2000 { return false }
+    let l = std.text.lower(md)
+    l.contains("verify you are human") || l.contains("verifying you are human")
+        || l.contains("checking your browser") || l.contains("verifying your browser")
+        || l.contains("quick browser check") || l.contains("security checkpoint")
+        || l.contains("performing security verification")
+        || l.contains("enable javascript and cookies to continue")
+        || l.contains("attention required! | cloudflare") || l.contains("access denied")
+        || l.contains("are you a robot") || l.contains("captcha") || l.contains("unusual traffic")
+        || l.contains("pardon our interruption")
+}
+
+pub fn looks_blocked(status: u64, md: str) -> bool {
+    status == 401 || status == 403 || status == 407 || status == 429 || status == 503 || looks_like_bot_check(md)
+}
+
+priv fn is_text_type(ctype: str) -> bool {
+    let l = std.text.lower(ctype)
+    l.len() == 0 || l.contains("html") || l.contains("text/") || l.contains("xml")
+}
+
+/// Plain text and markdown pass through as they are; anything else is converted as HTML.
+pub fn page_of(body: str, ctype: str, url: str, main_only: bool, want_links: bool) -> Page {
+    if ctype.contains("text/plain") || ctype.contains("text/markdown") { return Page { markdown: body.clone() } }
+    convert(body, url, main_only, want_links)
+}
+
+/// Scrapes `url` here, and through Firecrawl cloud when this machine was refused and `cloud` is on.
+pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -> Scraped needs { Web } {
+    let local_err = ""
+    let r = fetch(url, timeout_ms) catch {
+        e => {
+            local_err = std.text.show(e)
+            http.ClientResponse { status: 0 }
+        }
+    }
+    let refused = local_err.contains("is not allowed") || local_err.contains("bad url")
+    let blocked = local_err.len() > 0 && !refused
+    let doc = Scraped {}
+    let status = r.status.to_u64()
+    if local_err.len() == 0 {
+        let final_url = if r.url.len() > 0 { r.url.clone() } else { url.clone() }
+        let ctype = r.header("Content-Type") ?? ""
+        if is_text_type(ctype) {
+            let page = page_of(body_text(r), std.text.lower(ctype), final_url, main_only, false)
+            blocked = looks_blocked(status, page.markdown)
+            let d = Doc {
+                markdown: page.markdown.clone(),
+                metadata: Meta {
+                    title: page.title.clone(),
+                    description: page.description.clone(),
+                    sourceURL: url.clone(),
+                    url: final_url.clone(),
+                    statusCode: status,
+                    contentType: ctype.clone(),
+                },
+            }
+            doc = Scraped {
+                ok: true,
+                data_json: std.json.encode(d),
+                markdown: page.markdown.clone(),
+                title: page.title.clone(),
+                url: final_url.clone(),
+                source: "local",
+            }
+        } else {
+            local_err = "$ctype is not parsed on this machine (Firecrawl Local parses PDFs and Office files; fcb hands them to Firecrawl cloud)"
+            blocked = true
+        }
+    }
+    let cloud_err = ""
+    if blocked && cloud.on {
+        let c = cloud_scrape(url, main_only, cloud)
+        if c.ok {
+            return Scraped {
+                ok: true,
+                data_json: c.data_json,
+                markdown: c.markdown,
+                url: url.clone(),
+                source: "firecrawl-cloud",
+            }
+        }
+        cloud_err = c.error
+    }
+    if doc.ok {
+        doc.data_json = with_source(doc.data_json, "local")
+        if blocked {
+            let w = "This site did not serve the page to this machine (status $status), so the content is missing or is a bot check."
+            if cloud_err.len() > 0 { w = "$w Firecrawl cloud did not fetch it either. $cloud_err" }
+            else if !cloud.on { w = "$w Firecrawl cloud can fetch pages like this when FIRECRAWL_CLOUD is auto." }
+            doc.warning = w
+        }
+        return doc
+    }
+    let msg = local_err
+    if cloud_err.len() > 0 { msg = "$msg; Firecrawl cloud did not fetch it either: $cloud_err" }
+    Scraped { code: "FETCH_FAILED", error: msg, url: url.clone() }
+}

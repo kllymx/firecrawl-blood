@@ -1,0 +1,448 @@
+/// `map` and `crawl`: sitemaps, robots.txt, scope rules and the crawl frontier.
+namespace fcb
+
+/// Host without a leading "www.".
+pub fn host_key(u: str) -> str {
+    let p = std.url.parse(u) catch { std.Malformed { .. } => return "" }
+    let h = std.text.lower(p.host)
+    if h.starts_with("www.") { h[4..].clone() } else { h }
+}
+
+/// The registrable domain, approximated without a public-suffix list: the last two labels, or
+/// three under a two-letter country code with a generic second level (co.uk, com.au).
+pub fn site_domain(host: str) -> str {
+    let labels = host.split(".")
+    let n = labels.len()
+    if n <= 2 { return host.clone() }
+    let tld = labels[n - 1].clone()
+    let sld = labels[n - 2].clone()
+    let generic = sld == "co" || sld == "com" || sld == "org" || sld == "net" || sld == "ac" || sld == "gov" || sld == "edu" || sld == "ne" || sld == "or"
+    let keep: u64 = if tld.len() == 2 && generic { 3 } else { 2 }
+    let out = ""
+    for i in (n - keep)..n {
+        if out.len() > 0 { out.push(".") }
+        out.push(labels[i])
+    }
+    out
+}
+
+/// No fragment, and no trailing slash except on the root.
+pub fn canonical(u: str) -> str {
+    let s = u.clone()
+    let hash = s.find("#") ?? s.len()
+    let t = s[..hash].clone()
+    let p = std.url.parse(t) catch { std.Malformed { .. } => return "" }
+    if t.ends_with("/") && p.path != "/" { t[..(t.len() - 1)].clone() } else { t }
+}
+
+priv fn url_path(u: str) -> str {
+    let p = std.url.parse(u) catch { std.Malformed { .. } => return "" }
+    p.path.clone()
+}
+
+priv fn locs(xml: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        let s = xml.find_from("<loc>", i) ?? xml.len()
+        if s >= xml.len() { break }
+        let e = xml.find_from("</loc>", s + 5) ?? xml.len()
+        if e >= xml.len() { break }
+        let v = xml[(s + 5)..e].trim().replace("<![CDATA[", "").replace("]]>", "")
+        out.push(decode_entities(v.trim()))
+        i = e + 6
+    }
+    out
+}
+
+/// robots.txt rules for user-agent * (or a group naming firecrawl), plus its Sitemap lines.
+pub struct Robots {
+    pub allow: Vec<str> = []
+    pub disallow: Vec<str> = []
+    pub sitemaps: Vec<str> = []
+}
+
+priv fn strip_comment(line: str) -> str {
+    let h = line.find("#") ?? line.len()
+    line[..h].trim().clone()
+}
+
+pub fn parse_robots(text: str) -> Robots {
+    let star = Robots {}
+    let ours = Robots {}
+    let have_ours = false
+    let agents: Vec<str> = []
+    let in_rules = false
+    for raw in text.split("\n") {
+        let line = strip_comment(raw)
+        let colon = line.find(":") ?? line.len()
+        if colon >= line.len() { continue }
+        let key = std.text.lower(line[..colon].trim())
+        let val = line[(colon + 1)..].trim().clone()
+        if key == "sitemap" { star.sitemaps.push(val); continue }
+        if key == "user-agent" {
+            if in_rules { agents = []; in_rules = false }
+            agents.push(std.text.lower(val))
+            continue
+        }
+        if key != "allow" && key != "disallow" { continue }
+        in_rules = true
+        let mine = false
+        let any = false
+        for a in agents {
+            if a.contains("firecrawl") { mine = true }
+            if a == "*" { any = true }
+        }
+        if mine {
+            have_ours = true
+            if key == "allow" { ours.allow.push(val.clone()) } else if val.len() > 0 { ours.disallow.push(val.clone()) }
+        }
+        if any {
+            if key == "allow" { star.allow.push(val.clone()) } else if val.len() > 0 { star.disallow.push(val.clone()) }
+        }
+    }
+    if have_ours { ours.sitemaps = star.sitemaps; return ours }
+    star
+}
+
+/// Whether `path` matches a robots pattern (prefix, with * wildcards and a trailing $).
+priv fn robots_match(pattern: str, path: str) -> bool {
+    let anchored = pattern.ends_with("$")
+    let pat = if anchored { pattern[..(pattern.len() - 1)].clone() } else { pattern.clone() }
+    let parts = pat.split("*")
+    let at: u64 = 0
+    let first = true
+    for part in parts {
+        if first {
+            if !path.starts_with(part) { return false }
+            at = part.len()
+            first = false
+        } else {
+            let found = path.find_from(part, at) ?? path.len() + 1
+            if found > path.len() { return false }
+            at = found + part.len()
+        }
+    }
+    !anchored || at == path.len()
+}
+
+/// The longest matching rule wins; Allow wins a tie.
+pub fn robots_allowed(r: Robots, path: str) -> bool {
+    let best_allow: u64 = 0
+    let best_deny: u64 = 0
+    let denied = false
+    for p in r.allow {
+        if robots_match(p, path) && p.len() >= best_allow { best_allow = p.len() }
+    }
+    for p in r.disallow {
+        if robots_match(p, path) && p.len() > best_deny { best_deny = p.len(); denied = true }
+    }
+    !denied || best_allow >= best_deny
+}
+
+pub fn load_robots(origin: str) -> Robots needs { Web } {
+    let r = fetch("$origin/robots.txt", 10_000) catch { _ => return Robots {} }
+    if !r.is_ok() { return Robots {} }
+    parse_robots(body_text(r))
+}
+
+/// URLs from the site's sitemaps, following sitemap indexes, up to `cap`.
+pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64) -> Vec<str> needs { Web } {
+    let queue: Vec<str> = extra.clone()
+    queue.push("$origin/sitemap.xml")
+    let seen_files: Set<str> = []
+    let out: Vec<str> = []
+    let qi: u64 = 0
+    while qi < queue.len() && seen_files.len() < 50 && out.len() < cap {
+        let sm = queue[qi].clone()
+        qi += 1
+        if !seen_files.insert(sm.clone()) { continue }
+        let r = fetch(sm, 15_000) catch { _ => continue }
+        if !r.is_ok() { continue }
+        let xml = body_text(r)
+        let is_index = xml.contains("<sitemapindex")
+        for u in move locs(xml) {
+            if is_index { queue.push(u) } else if out.len() < cap { out.push(u) }
+        }
+    }
+    out
+}
+
+/// URLs from the site's sitemaps plus the links on the start page, subdomains included.
+pub fn map_site(start: str, limit: u64, search: str) -> Vec<str> needs { Web } {
+    let seed = std.url.parse(start) catch { std.Malformed { .. } => return [] }
+    let origin = seed.origin()
+    let domain = site_domain(host_key(start))
+    let robots = load_robots(origin)
+    let candidates = sitemap_urls(origin, robots.sitemaps, limit * 2)
+    let r = fetch(start, 30_000) catch { _ => http.ClientResponse { status: 0 } }
+    if r.is_ok() {
+        let final_url = if r.url.len() > 0 { r.url.clone() } else { start.clone() }
+        candidates.push(final_url.clone())
+        let page = to_markdown(body_text(r), final_url, false)
+        for l in page.links { candidates.push(l.clone()) }
+    }
+    let needle = std.text.lower(search)
+    let seen: Set<str> = []
+    let out: Vec<str> = []
+    for c in candidates {
+        if !(c.starts_with("http://") || c.starts_with("https://")) { continue }
+        if site_domain(host_key(c)) != domain { continue }
+        let key = canonical(c)
+        if key.len() == 0 { continue }
+        if needle.len() > 0 && !std.text.lower(key).contains(needle) { continue }
+        if seen.insert(key.clone()) {
+            out.push(key)
+            if out.len() >= limit { break }
+        }
+    }
+    out
+}
+
+priv fn skipped_extension(path: str) -> bool {
+    let p = std.text.lower(path)
+    let slash = p.rfind("/") ?? 0
+    let dot = p.rfind(".") ?? 0
+    if dot <= slash { return false }
+    let ext = p[(dot + 1)..].clone()
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp" || ext == "svg" || ext == "ico"
+        || ext == "bmp" || ext == "tiff" || ext == "avif" || ext == "css" || ext == "js" || ext == "mjs" || ext == "map"
+        || ext == "woff" || ext == "woff2" || ext == "ttf" || ext == "otf" || ext == "eot" || ext == "mp3" || ext == "mp4"
+        || ext == "m4a" || ext == "mov" || ext == "avi" || ext == "webm" || ext == "wav" || ext == "ogg" || ext == "zip"
+        || ext == "gz" || ext == "tar" || ext == "tgz" || ext == "bz2" || ext == "7z" || ext == "rar" || ext == "dmg"
+        || ext == "exe" || ext == "msi" || ext == "pkg" || ext == "deb" || ext == "rpm" || ext == "apk" || ext == "iso"
+        || ext == "bin" || ext == "pdf" || ext == "doc" || ext == "docx" || ext == "xls" || ext == "xlsx" || ext == "ppt"
+        || ext == "pptx" || ext == "csv" || ext == "epub"
+}
+
+/// The directory a crawl stays under unless --entire-domain is set (Local's rule).
+pub fn scope_prefix(path: str) -> str {
+    if path.ends_with("/") { return path.clone() }
+    let slash = path.rfind("/") ?? 0
+    let last = path[(slash + 1)..].clone()
+    if last.contains(".") { return path[..(slash + 1)].clone() }
+    "$path/"
+}
+
+pub struct CrawlOpts {
+    pub limit: u64 = 100
+    pub max_depth: u64 = 1000000
+    pub entire_domain: bool = false
+    pub concurrency: u64 = 8
+    pub ignore_robots: bool = false
+    pub main_only: bool = true
+    /// Fill `CrawlPage.json` (the API document) instead of `CrawlPage.markdown`.
+    pub want_json: bool = false
+}
+
+pub struct CrawlPage {
+    pub url: str = ""
+    pub title: str = ""
+    pub markdown: str = ""
+    pub json: str = ""
+    order: u64 = 0
+}
+
+pub struct CrawlOutcome {
+    pub pages: Vec<CrawlPage> = []
+    pub errors: Vec<str> = []
+    pub robots_blocked: Vec<str> = []
+}
+
+priv fn in_scope(u: str, seed_host: str, seed_path: str, prefix: str, entire: bool) -> bool {
+    if !(u.starts_with("http://") || u.starts_with("https://")) { return false }
+    if host_key(u) != seed_host { return false }
+    let path = url_path(u)
+    if skipped_extension(path) { return false }
+    if entire { return true }
+    path == seed_path || path.starts_with(prefix) || "$path/" == prefix
+}
+
+/// One URL the crawl has accepted, and how many links deep it was found.
+priv struct Job {
+    url: str = ""
+    depth: u64 = 0
+}
+
+/// What the workers share. `raw` holds links as written, so a navigation link repeated on every
+/// page is parsed once; `visited` holds them in canonical form.
+priv struct Frontier {
+    jobs: Vec<Job> = []
+    sent: u64 = 0
+    active: u64 = 0
+    raw: Set<str>
+    visited: Set<str>
+    pages: Vec<CrawlPage> = []
+    errors: Vec<str> = []
+    blocked: Vec<str> = []
+}
+
+/// What does not change during a crawl.
+priv struct Site {
+    host: str
+    path: str
+    prefix: str
+    robots: Robots
+    o: CrawlOpts
+}
+
+/// What fetching one job produced.
+priv struct Visit {
+    page: Option<CrawlPage> = .None
+    links: Vec<str> = []
+    redirect: str = ""
+    error: str = ""
+}
+
+priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web } {
+    let u = job.url.clone()
+    let r = Web.send(request(u, 30_000), false) catch { e => return Visit { error: "$u: ${std.text.show(e)}" } }
+    let status = r.status.to_u64()
+    if status >= 300 && status < 400 {
+        let next = std.url.resolve(u, r.header("Location") ?? "") catch { std.Malformed { .. } => return Visit { error: "$u: bad redirect" } }
+        return Visit { redirect: next.href() }
+    }
+    if status >= 400 { return Visit { error: "$u: HTTP $status" } }
+    let ctype = r.header("Content-Type") ?? ""
+    let lc = std.text.lower(ctype)
+    if !(lc.len() == 0 || lc.contains("html") || lc.contains("text/")) { return Visit { error: "$u: $ctype skipped" } }
+    let page = page_of(body_text(r), lc, u, o.main_only, job.depth < o.max_depth)
+    let out = CrawlPage { url: u.clone(), title: page.title.clone() }
+    if o.want_json {
+        let d = Doc {
+            markdown: page.markdown,
+            metadata: Meta { title: page.title, description: page.description, sourceURL: u.clone(), url: u.clone(), statusCode: status, contentType: ctype },
+        }
+        out.json = std.json.encode(d)
+    } else {
+        out.markdown = page.markdown
+    }
+    Visit { page: .Some(out), links: page.links }
+}
+
+/// Links worth queueing, in canonical form, and those robots.txt forbids.
+priv fn sift(links: Vec<str>, s: Site) -> (Vec<str>, Vec<str>) {
+    let keep: Vec<str> = []
+    let blocked: Vec<str> = []
+    for l in links {
+        if !in_scope(l, s.host, s.path, s.prefix, s.o.entire_domain) { continue }
+        let k = canonical(l)
+        if k.len() == 0 { continue }
+        if robots_allowed(s.robots, url_path(l)) { keep.push(k) } else { blocked.push(k) }
+    }
+    (keep, blocked)
+}
+
+/// Hands jobs to idle workers while the limit has room, and closes the channel once nothing is
+/// queued or running. A page that failed gives its place back.
+priv fn dispatch(mut f: Frontier, ch: std.sync.Channel<u64>, limit: u64) {
+    while f.sent < f.jobs.len() && f.pages.len() + f.active < limit {
+        let _ = ch.try_send(f.sent)
+        f.sent += 1
+        f.active += 1
+    }
+    if f.active == 0 { ch.close() }
+}
+
+priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web } {
+    loop {
+        let i = ch.recv() catch { _ => break }
+        let job = m.with { mut f => f.jobs[i].clone() }
+        let v = visit(job, s.o)
+        let fresh: Vec<str> = []
+        if v.links.len() > 0 {
+            fresh = m.with { mut f =>
+                let out: Vec<str> = []
+                for l in v.links { if f.raw.insert(l.clone()) { out.push(l.clone()) } }
+                out
+            }
+        }
+        let (keep, blocked) = sift(fresh, s)
+        let hop_ok = v.redirect.len() > 0 && in_scope(v.redirect, s.host, s.path, s.prefix, s.o.entire_domain)
+        m.with { mut f =>
+            f.active -= 1
+            if v.error.len() > 0 { f.errors.push(v.error.clone()) }
+            if hop_ok {
+                let k = canonical(v.redirect)
+                let key = if k == canonical(job.url) { "redirect ${v.redirect}" } else { k }
+                if f.visited.insert(key) {
+                    if robots_allowed(s.robots, url_path(v.redirect)) { f.jobs.push(Job { url: v.redirect.clone(), depth: job.depth }) } else { f.blocked.push(v.redirect.clone()) }
+                }
+            }
+            if v.page is .Some(p) {
+                let q = p.clone()
+                q.order = i
+                f.pages.push(q)
+            }
+            for k in keep { if f.visited.insert(k.clone()) { f.jobs.push(Job { url: k.clone(), depth: job.depth + 1 }) } }
+            for k in blocked { if f.visited.insert(k.clone()) { f.blocked.push(k.clone()) } }
+            dispatch(mut f, ch, s.o.limit)
+        }
+    }
+}
+
+/// Crawls from `start` with `o.concurrency` workers. Each one fetches a page, converts it on its
+/// own thread and queues the links it finds. Pages come back in the order they were queued.
+pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, std.tasks.Tasks } {
+    let seed = std.url.parse(start) catch { std.Malformed { .. } => return CrawlOutcome { errors: ["bad url $start"] } }
+    let origin = seed.origin()
+    let robots = if o.ignore_robots { Robots {} } else { load_robots(origin) }
+    let extra = robots.sitemaps.clone()
+    let s = Site { host: host_key(start), path: seed.path.clone(), prefix: scope_prefix(seed.path), robots, o: o.clone() }
+    let f = Frontier { raw: [], visited: [] }
+    f.visited.insert(canonical(start))
+    f.jobs.push(Job { url: start.clone() })
+    let (keep, blocked) = sift(sitemap_urls(origin, extra, o.limit * 4), s)
+    for k in keep { if f.visited.insert(k.clone()) { f.jobs.push(Job { url: k.clone(), depth: 1 }) } }
+    for k in blocked { if f.visited.insert(k.clone()) { f.blocked.push(k.clone()) } }
+    let ch: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    dispatch(mut f, ch, o.limit)
+    let m = std.sync.Mutex.new(f)
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..o.concurrency { workers.push(fork { crawl_worker(m, ch, s) }) }
+        for w in move workers { std.tasks.Task.join_ok(move w) }
+    }
+    ch.release()
+    let done = std.sync.Mutex.into_inner(move m)
+    done.pages.sort_unstable_by(|a, b| a.order.cmp(b.order))
+    CrawlOutcome { pages: done.pages, errors: done.errors, robots_blocked: done.blocked }
+}
+
+/// Local's file name: a 4-digit index and the URL with unsafe characters as underscores.
+pub fn file_name_for(url: str, index: u64) -> str {
+    let s = url.clone()
+    if s.starts_with("https://") { s = s[8..].clone() } else if s.starts_with("http://") { s = s[7..].clone() }
+    let slug = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.'
+        if ok && b < 128 { slug.push_byte(b) } else { slug.push("_") }
+    }
+    let a: u64 = 0
+    let z = slug.len()
+    while a < z && slug.byte(a) == '_' { a += 1 }
+    while z > a && slug.byte(z - 1) == '_' { z -= 1 }
+    let body = slug[a..z].clone()
+    if body.len() > 120 { body = body[..120].clone() }
+    let n = index + 1
+    let pad = if n < 10 { "000" } else if n < 100 { "00" } else if n < 1000 { "0" } else { "" }
+    "$pad$n-$body.md"
+}
+
+/// A value on one line: control characters become spaces.
+pub fn one_line(v: str) -> str {
+    let out = ""
+    let run: u64 = 0
+    let n = v.len()
+    for i in 0..n {
+        let b = v.byte(i)
+        if b < 32 || b == 127 {
+            if i > run { out.push(v[run..i]) }
+            out.push(" ")
+            run = i + 1
+        }
+    }
+    if n > run { out.push(v[run..n]) }
+    out.trim().clone()
+}

@@ -1,0 +1,15 @@
+clean build (no caches) run 1: 4.36 s
+clean build (no caches) run 2: 4.38 s
+warm global cache build: 2.48 s
+one-line edit run 1: 2.12 s
+one-line edit run 2: 2.46 s
+one-line edit run 3: 2.50 s
+rustc=rustc 1.99.1 (58cf8f9c3 2026-10-13) ncpu=18 commit=25528c1
+fat-LTO clean: 188.65 s
+fat-LTO one-line edit: 90.43 s
+no-LTO clean: 95.08 s
+no-LTO one-line edit: 5.38 s
+dev clean: 45.00 s
+dev one-line edit: 1.05 s
+fcb bytes: 2988448
+firecrawl-local bytes: 19899872

@@ -1,0 +1,82 @@
+/// `fcb serve`: Firecrawl's v2 scrape endpoint on loopback, for SDKs and tools that speak the API.
+namespace fcb
+
+/// Scrapes that may run at once, and requests that may wait for one.
+priv const SERVE_WORKERS: u64 = 32
+priv const SERVE_QUEUE: u64 = 1024
+
+priv const R_SCRAPE: u32 = 0
+priv const R_HOME: u32 = 1
+priv const R_SCRAPE_V1: u32 = 2
+
+priv layer ApiRoutes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/v2/scrape", R_SCRAPE, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/v1/scrape", R_SCRAPE_V1, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "/", R_HOME, http.BodyPlan.Discard)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id != R_HOME { return http.Outcome.Reply(http.Response.status(meta.match_status)) }
+        http.Outcome.Reply(http.Response.ok("fcb $VERSION: POST /v2/scrape {\"url\": \"https://example.com\"}\n"))
+    }
+}
+
+/// Runs each scrape on a worker thread, so a slow site holds up nobody else.
+priv layer ScrapeApi(cloud: CloudCfg): http.WorkerHandler needs { Web } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(answer(std.text.from_utf8_lossy(req.body_bytes()), cloud))
+    }
+}
+
+priv fn answer(text: str, cloud: CloudCfg) -> http.Response needs { Web } {
+    let v = std.json.Value.parse(text) catch {
+        _ => return json_reply(400, "{\"success\":false,\"error\":\"body must be JSON\"}"),
+    }
+    let url_v = v.get("url") catch { _ => std.json.Value.Null }
+    let url = url_v.as_str() ?? ""
+    if url.len() == 0 { return json_reply(400, "{\"success\":false,\"error\":\"url is required\"}") }
+    let main_v = v.get("onlyMainContent") catch { _ => std.json.Value.Null }
+    let s = scrape_url(url, main_v.as_bool() ?? true, 30_000, cloud)
+    json_reply(if s.ok { 200 } else { 502 }, envelope(s))
+}
+
+priv fn json_reply(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+priv struct ServeError { message: str }
+
+/// Serves until killed. Loopback only, like Firecrawl Local's default.
+pub fn cmd_serve(port: u16) -> u8 needs { Web, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    serve_api(port, cloud_cfg()) catch { ServeError { message } => { std.sys.Stdio.eprintln("serve: $message"); return 1 } }
+    0
+}
+
+priv fn serve_api(port: u16, cloud: CloudCfg) needs { Web, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
+    let workers = std.num.min(SERVE_WORKERS, http.WorkerPool.max_workers())
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: SERVE_QUEUE }, workers }) catch {
+        http.WorkerLimitExceeded { .. } => fail ServeError { message: "could not start $workers workers" },
+    }
+    defer pool.release()
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, max_conns: SERVE_QUEUE }) catch {
+        _ => fail ServeError { message: "could not listen on 127.0.0.1:$port" },
+    }
+    defer handle.release()
+    std.sys.Stdio.eprintln("fcb $VERSION serving the Firecrawl v2 scrape API on http://127.0.0.1:$port")
+    let fault = provide { http.SseHub.None, ScrapeApi(cloud) } {
+        scope {
+            let jobs = fork { pool.run() }
+            defer pool.close()
+            let ended = provide { http.WorkerLane.FromPool(pool) } {
+                provide { ApiRoutes, http.Ticker.None, http.PipeLane.None } {
+                    try { srv.run()?; "" } catch { std.sys.IoError { kind, .. } => "$kind", _ => "two routes conflict" }
+                }
+            }
+            pool.close()
+            jobs.join_ok()
+            ended
+        }
+    }
+    if fault.len() > 0 { fail ServeError { message: "the server stopped: $fault" } }
+}

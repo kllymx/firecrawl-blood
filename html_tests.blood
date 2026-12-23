@@ -1,0 +1,49 @@
+namespace fcb
+
+test "headings, paragraphs and links resolve against the page" {
+    let p = to_markdown("<h1>Title</h1><p>Hello <a href=\"/docs\">docs</a>.</p>", "https://example.com/a/", true)
+    assert p.markdown == "# Title\n\nHello [docs](https://example.com/docs)."
+}
+
+test "scripts, styles and navigation are dropped in main-content mode" {
+    let html = "<nav><a href=\"/x\">menu</a></nav><script>if (a < b) { x() }</script><style>p{}</style><main><p>Body</p></main><footer>foot</footer>"
+    assert to_markdown(html, "https://example.com/", true).markdown == "Body"
+    assert to_markdown(html, "https://example.com/", false).markdown.contains("menu")
+}
+
+test "lists, code and entities" {
+    let html = "<ul><li>one &amp; two</li><li><code>x &lt; y</code></li></ul><pre><code>fn main() {\n    1\n}</code></pre>"
+    let md = to_markdown(html, "https://example.com/", true).markdown
+    assert md == "- one & two\n- `x < y`\n\n```\nfn main() {\n    1\n}\n```"
+}
+
+test "title and description come from the head" {
+    let p = to_markdown("<head><title>A &amp; B</title><meta name=\"description\" content=\"About\"></head><p>x</p>", "https://example.com/", true)
+    assert p.title == "A & B"
+    assert p.description == "About"
+}
+
+test "a table becomes a markdown table" {
+    let md = to_markdown("<table><tr><th>a</th><th>b</th></tr><tr><td>1</td><td>2</td></tr></table>", "https://e.com/", true).markdown
+    assert md == "| a | b |\n| --- | --- |\n| 1 | 2 |"
+}
+
+test "links are collected for map, including ones in navigation" {
+    let p = to_markdown("<nav><a href=\"/a\">a</a></nav><p><a href=\"b#x\">b</a></p>", "https://e.com/d/", true)
+    assert p.links.len() == 2
+    assert p.links[0] == "https://e.com/a"
+    assert p.links[1] == "https://e.com/d/b#x"
+}
+
+test "hidden tab panels, hidden code and streamed content stay; other hidden elements go" {
+    let md = to_markdown("<main><p>Intro</p><div role=\"tabpanel\" hidden>Python tab</div><div hidden><pre>npm install</pre></div><div hidden id=\"S:0\"><p>Streamed late</p></div><div hidden>Dropped one</div><p style=\"color: red; display: none !important\">Dropped two</p><p aria-hidden=\"true\">Dropped three</p></main>", "https://e.com/", true).markdown
+    assert md.contains("Python tab")
+    assert md.contains("npm install")
+    assert md.contains("Streamed late")
+    assert !md.contains("Dropped")
+}
+
+test "a stray quote in a tag does not swallow the page" {
+    let md = to_markdown("<main><a href=\"/x\"\">First</a><p>Second paragraph</p></main>", "https://e.com/", true).markdown
+    assert md.contains("Second paragraph")
+}

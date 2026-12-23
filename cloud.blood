@@ -1,0 +1,93 @@
+/// Firecrawl cloud fallback, as in Firecrawl Local: a page this machine could not get is retried
+/// through the Firecrawl API, keyless unless FIRECRAWL_API_KEY is set.
+namespace fcb
+
+pub struct CloudResult {
+    pub ok: bool = false
+    pub data_json: str = ""
+    pub markdown: str = ""
+    pub error: str = ""
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.os.env(name) catch { _ => return fallback.clone() }
+    let t = v.trim().clone()
+    if t.len() == 0 { fallback.clone() } else { t }
+}
+
+pub struct CloudCfg {
+    pub on: bool = true
+    pub base: str = "https://api.firecrawl.dev"
+    pub key: str = ""
+}
+
+/// FIRECRAWL_CLOUD read the way Local reads it: unset means the fallback is on, and a value
+/// that is not understood means off. FIRECRAWL_API_URL and FIRECRAWL_API_KEY as in Local.
+pub fn cloud_cfg() -> CloudCfg needs { std.sys.Env } {
+    let raw = std.text.lower(env_or("FIRECRAWL_CLOUD", ""))
+    let on = raw.len() == 0 || raw == "on" || raw == "auto" || raw == "fallback" || raw == "true" || raw == "1"
+        || raw == "yes" || raw == "enabled" || raw == "enable"
+    let base = env_or("FIRECRAWL_API_URL", "https://api.firecrawl.dev")
+    while base.ends_with("/") { base = base[..(base.len() - 1)].clone() }
+    CloudCfg { on, base, key: env_or("FIRECRAWL_API_KEY", "") }
+}
+
+/// `obj` (a JSON object) with a "source" member added.
+pub fn with_source(obj: str, source: str) -> str {
+    let t = obj.trim()
+    if !t.ends_with("}") { return t.clone() }
+    let head = t[..(t.len() - 1)].trim().clone()
+    let out = head.clone()
+    if !head.ends_with("{") { out.push(",") }
+    out.push("\"source\":\"")
+    out.push(source)
+    out.push("\"}")
+    out
+}
+
+priv fn json_field_str(v: std.json.Value, key: str) -> str {
+    let f = v.get(key) catch { _ => return "" }
+    f.as_str() ?? ""
+}
+
+/// POST /v2/scrape on Firecrawl cloud.
+pub fn cloud_scrape(url: str, main_only: bool, cfg: CloudCfg) -> CloudResult needs { Web } {
+    let base = cfg.base.clone()
+    let origin = "fcb@blood-$VERSION"
+    let body = "{\"url\":"
+    body.push(std.json.encode(url))
+    body.push(",\"formats\":[\"markdown\"],\"onlyMainContent\":")
+    body.push(if main_only { "true" } else { "false" })
+    body.push(",\"origin\":")
+    body.push(std.json.encode(origin))
+    body.push("}")
+    let key = cfg.key.clone()
+    let req = http.ClientRequest.post("$base/v2/scrape")
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { total_ms: 120_000 })
+        .with_max_response_bytes(MAX_BODY)
+    let signed = try {
+        let r1 = req.with_header("x-origin", origin)?.with_header("User-Agent", "fcb/$VERSION")?
+        if key.len() > 0 { r1.with_bearer(key)? } else { r1 }
+    } catch {
+        _ => return CloudResult { error: "could not build the Firecrawl cloud request" },
+    }
+    let resp = Web.send(signed, false) catch {
+        e => return CloudResult { error: "could not reach Firecrawl cloud: ${std.text.show(e)}" },
+    }
+    let status = resp.status.to_u64()
+    let text = body_text(resp)
+    let v = std.json.Value.parse(text) catch {
+        _ => return CloudResult { error: "Firecrawl cloud returned $status" },
+    }
+    if status < 200 || status >= 300 {
+        let msg = json_field_str(v, "error")
+        return CloudResult { error: "Firecrawl cloud returned $status: $msg" }
+    }
+    let data = v.get("data") catch { _ => return CloudResult { error: "Firecrawl cloud sent no data" } }
+    CloudResult {
+        ok: true,
+        data_json: with_source(data.encode(), "firecrawl-cloud"),
+        markdown: json_field_str(data, "markdown"),
+    }
+}

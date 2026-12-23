@@ -1,0 +1,95 @@
+# fcb guide
+
+[Overview and downloads](README.md) · [Commands](#use) · [Cloud fallback](#firecrawl-cloud-fallback) · [Safety](#safety) · [Limits](#limits) · [Source build](#build-from-source)
+
+## Use
+
+Start with public URLs. The examples disable cloud retries for this terminal session.
+
+```sh
+export FIRECRAWL_CLOUD=off
+./fcb scrape https://example.com                 # Firecrawl JSON: {"success":true,"data":{"markdown":...,"metadata":{...}}}
+./fcb scrape https://example.com --markdown      # just the markdown
+./fcb scrape https://example.com https://example.org   # several pages: a JSON array of envelopes
+./fcb scrape https://example.com --full-page     # keep nav, header, footer and asides
+
+./fcb crawl https://docs.firecrawl.dev/ --limit 100 --out docs   # one markdown file per page, an index on stdout
+./fcb crawl https://example.com --max-depth 2 --entire-domain --concurrency 32
+./fcb map https://docs.firecrawl.dev/ --search scrape --limit 50  # {"success":true,"links":[...]}
+
+./fcb serve --port 3002                          # POST /v2/scrape (and /v1/scrape) on 127.0.0.1
+```
+
+Flags follow Local's: `--limit` (crawl 100, map 5000), `--max-depth`, `--entire-domain`, `--concurrency` (8, max 64), `--out`, `--ignore-robots`, `--timeout MS`, `--public-only`.
+
+`crawl` runs `--concurrency` workers. Each one fetches a page, converts it and queues its links, and pages come back in queue order. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses. Without `--out` it prints one JSON document with every page.
+
+`serve` runs up to 32 scrapes at once and answers the Firecrawl SDKs. With the Python SDK:
+
+```python
+from firecrawl import Firecrawl
+fc = Firecrawl(api_key="fc-local", api_url="http://127.0.0.1:3002")
+print(fc.scrape("https://example.com/").markdown[:200])
+```
+
+## Firecrawl Cloud fallback
+
+By default, `scrape` and `serve` can retry a page through Firecrawl Cloud after a connection failure, a bot check, or a response that fcb can't parse locally, such as a PDF. Cloud results carry `"source": "firecrawl-cloud"`. `crawl` and `map` don't use that fallback.
+
+| Variable | Effect |
+|---|---|
+| `FIRECRAWL_CLOUD=off` | Never call the cloud. Unset means on, as in Local. |
+| `FIRECRAWL_API_KEY` | A cloud retry can use your account's credits. Without a key, the request is subject to keyless access limits. |
+| `FIRECRAWL_API_URL` | Cloud endpoint (default `https://api.firecrawl.dev`). Use only an HTTPS endpoint you trust. |
+
+The cloud request includes the full URL (including query parameters), Markdown format, `onlyMainContent`, the fcb origin and version, and your API key as a bearer token if set. Don't use signed links, credentials or private data. Set `FIRECRAWL_CLOUD=off` before starting the CLI or server to keep requests local to your machine and the target site.
+
+## Safety
+
+- Cloud metadata and link-local addresses (169.254.0.0/16, 100.100.100.200, fe80::/10, and their IPv4-mapped forms) are always refused, after DNS resolution.
+- `serve` listens on 127.0.0.1 only and has no client authentication. Don't expose it to the network. It refuses localhost and private network targets unless you pass `--allow-private`.
+- On the command line, `scrape`, `crawl` and `map` can reach your LAN, as Local's do. `--public-only` turns that off.
+- **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA.
+
+## Limits
+
+- **TLS 1.3 only.** TLS 1.2-only sites fail locally. Cloud fallback may help for `scrape` and `serve`.
+- **Strict HTTP/1.1 parser.** Some servers' replies are rejected as malformed (`bad reply at byte N`). No HTTP/2 client.
+- **IPv4 only.**
+- **No JavaScript rendering, PDFs or Office files locally.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
+- **The HTML-to-markdown converter is a streaming tag scanner, not a WHATWG tree builder.** That is a large part of why it is fast. It keeps a little more boilerplate than Local on some sites, leaves a few rarer named entities (`&zcaron;`, `&dstrok;`) undecoded, and slows down on absurd nesting (20,000 nested lists took 1.3 s).
+- **Pre-alpha everything.** Blood changes weekly, has no package registry, and its TLS has had no audit.
+- `blood lint` reports 18 swallowed-error warnings (best-effort fallbacks that drop an error on purpose) and one export used only by a test.
+
+## Build from source
+
+You need Clang 16 or newer (Xcode's command line tools on macOS). From the repository root, download and review the [Blood installer](https://github.com/anomalyco/blood/blob/aca318dd3399d2e5fd63f1c4ac201eb34419c615/tools/install/install.sh) before running it.
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/aca318dd3399d2e5fd63f1c4ac201eb34419c615/tools/install/install.sh
+```
+
+```sh
+sh install.sh --version 0.0.20          # about 230 MB in ~/.blood
+export PATH="$HOME/.blood/bin:$PATH"
+
+blood pkg fetch     # the http package, pinned to v0.0.20 in package.lock
+blood test          # ok ... passed=17 failed=0
+blood build         # writes ./fcb (optimized; about 4 s on an M5 Max, 36 s on a 4-core VM)
+```
+
+On a pre-Haswell x86-64 CPU, build with `BLOOD_CPU=generic blood build`.
+
+## Layout
+
+| File | What it does |
+|---|---|
+| `main.blood` | CLI, JSON envelopes, `crawl --out` files |
+| `fetch.blood` | Request headers, redirects, gzip, certificate roots, the metadata-address guard |
+| `scrape.blood` | One page: fetch, block detection, Cloud fallback |
+| `cloud.blood` | Firecrawl Cloud fallback |
+| `html.blood` | HTML to markdown, main-content rules, metadata |
+| `crawl.blood` | robots.txt, sitemaps, `map`, the crawl worker pool |
+| `serve.blood` | `/v2/scrape` server |
+| `roots.blood` | Mozilla's CA certificates, generated by `tools/mkroots.py` |
+| `*_tests.blood` | 17 tests |

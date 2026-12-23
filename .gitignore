@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/fcb
+/dist/
+/bench/corpus/
+/bench/out/
+__pycache__/
+.DS_Store
+/install.sh

@@ -1,0 +1,102 @@
+![Firecrawl Local, rebuilt in Blood](media/blood.png)
+
+<p align="center">
+  <a href="#install"><strong>Install fcb</strong></a> ·
+  <a href="GUIDE.md">CLI guide</a> ·
+  <a href="BENCHMARKS.md">Reproduce the benchmarks</a> ·
+  <a href="https://github.com/firecrawl/firecrawl/tree/main/apps/local">Official Firecrawl Local</a>
+</p>
+
+> “May 2027 be the year of the Blood rewrite.”  
+> [Kit Langton, December 22, 2026](https://x.com/kitlangton/status/2135472599459320165)
+
+Couldn't wait.
+
+I rewrote four commands from [Firecrawl Local](https://github.com/firecrawl/firecrawl/tree/main/apps/local) in [Blood](https://blood-lang.org/): `scrape`, `crawl`, `map` and `serve`. The result is `fcb`, a 3 MB binary on Apple Silicon. Naturally, I used it to scrape Blood.
+
+```sh
+FIRECRAWL_CLOUD=off ./fcb scrape https://blood-lang.org --markdown
+```
+
+This is a personal experiment, not an official release. **For the supported Rust CLI, [install Firecrawl Local](https://github.com/firecrawl/firecrawl/tree/main/apps/local#install).**
+
+## The race
+
+1,478 saved docs pages. Same M5 Max. Eight workers each. Both writing Markdown to disk.
+
+![Real-time replay of the median local crawl: Rust Local finished in 2.84 seconds, fcb in 0.26 seconds.](media/race.gif)
+
+The bars replay [request timestamps](bench/results/0.3.0/macos-m5max/crawl_c8.json) from the local server. The clocks stop when each process exits. Local also writes the site's 404 pages. At 32 workers the gap narrows to 1.53 s vs 0.25 s.
+
+## What about the live web?
+
+The Scrape API hit **10,993 pages/s** on saved pages served from memory with 64 requests in flight. On the live site, the full docs crawls finished **0.8 seconds apart**. For 100 live pages, Rust Local finished just ahead: 1.34 s vs 1.38 s.
+
+![Scrape API on saved pages: Blood 10,993 pages per second, Rust Local 980. Live docs crawl: Blood 5.1 seconds, Rust Local 5.9.](media/benchmarks.png)
+
+This compares two implementations, not two languages. `fcb` has a simpler HTML cleaner and returns less metadata. It doesn't render JavaScript, parse PDFs locally or support search. [Full results, tradeoffs and scripts](BENCHMARKS.md).
+
+## Install
+
+Blood is pre-alpha and its TLS stack is unaudited. Use public pages only. **Cloud fallback is on by default.** `scrape` and `serve` may send the full URL to Firecrawl Cloud on retry. The examples below turn it off. Read the [safety notes](GUIDE.md#safety) before using it.
+
+Download the file for your platform and `SHA256SUMS` from [the v0.3.0 release](https://github.com/kllymx/firecrawl-blood/releases/tag/v0.3.0). No Blood compiler or API key is needed for the local demo.
+
+| Platform | File | Needs |
+|---|---|---|
+| macOS, Apple Silicon | `fcb-macos-arm64` | macOS 15 or newer |
+| Linux x86-64 | `fcb-linux-x86_64` | glibc 2.34+, a Haswell or newer CPU (x86-64-v3) |
+| Linux arm64 | `fcb-linux-arm64` | glibc 2.34+ |
+
+From the download directory, verify the file before running it. On macOS with Apple Silicon:
+
+```sh
+grep ' fcb-macos-arm64$' SHA256SUMS | shasum -a 256 -c - &&
+  install -m 755 fcb-macos-arm64 ./fcb
+```
+
+The macOS binary is ad-hoc signed, not notarized. If macOS blocks it, use the [source build](GUIDE.md#build-from-source) instead.
+
+On Linux:
+
+```sh
+(
+case "$(uname -m)" in
+  x86_64) file=fcb-linux-x86_64 ;;
+  aarch64|arm64) file=fcb-linux-arm64 ;;
+  *) echo "Unsupported architecture" >&2; exit 1 ;;
+esac
+grep " $file\$" SHA256SUMS | sha256sum -c - &&
+  install -m 755 "$file" ./fcb
+)
+```
+
+Try the command from the video:
+
+```sh
+export FIRECRAWL_CLOUD=off
+./fcb --version
+./fcb scrape https://blood-lang.org --markdown
+```
+
+You should see `fcb 0.3.0` followed by the Blood homepage as Markdown. The executable stays in this directory and does not replace `firecrawl-local`.
+
+No Windows or Intel Mac binary is available.
+
+## Try it
+
+```sh
+export FIRECRAWL_CLOUD=off
+./fcb scrape https://example.com --markdown
+./fcb crawl https://docs.firecrawl.dev --limit 10 --out docs
+./fcb map https://docs.firecrawl.dev --limit 10
+./fcb serve --port 3002
+```
+
+`serve` starts a local scrape API on `127.0.0.1`. See the [CLI and Python SDK examples](GUIDE.md#use), [build from source](GUIDE.md#build-from-source) or read the [limits](GUIDE.md#limits).
+
+## License
+
+[AGPL-3.0](LICENSE). I ported the cleaning rules and file layout from [Firecrawl Local](https://github.com/firecrawl/firecrawl/tree/main/apps/local).
+
+Binaries include the Blood standard library and `http` package (MIT, Copyright (c) 2026 Anomaly), and Mozilla's CA certificate list (MPL-2.0, from [curl.se/ca](https://curl.se/docs/caextract.html)). Notices are in [licenses/](licenses/).

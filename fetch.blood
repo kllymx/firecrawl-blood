@@ -1,0 +1,115 @@
+/// Fetching: request shape, redirects, gzip, and the link-local and metadata guard.
+namespace fcb
+
+pub const VERSION: str = "0.3.0"
+priv const UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 FirecrawlBlood/0.3.0 (+https://firecrawl.dev/local)"
+priv const ACCEPT: str = "text/html,application/xhtml+xml,application/xml;q=0.9,text/markdown;q=0.9,*/*;q=0.8"
+pub const MAX_BODY: u64 = 33554432
+
+/// WHATWG serialisation: Unicode paths go out percent-encoded and Unicode hosts as punycode.
+pub fn wire_url(url: str) -> str {
+    let p = std.url.parse(url) catch { std.Malformed { .. } => return url.clone() }
+    p.href()
+}
+
+/// A GET with the same headers Firecrawl Local sends, plus gzip.
+pub fn request(url: str, timeout_ms: u64) -> http.ClientRequest {
+    let target = wire_url(url)
+    let base = http.ClientRequest.get(target)
+        .with_timeout(http.ClientTimeout { total_ms: timeout_ms })
+        .with_max_response_bytes(MAX_BODY)
+    try {
+        base.with_header("User-Agent", UA)?
+            .with_header("Accept", ACCEPT)?
+            .with_header("Accept-Language", "en-US,en;q=0.9")?
+            .with_header("Accept-Encoding", "gzip")?
+    } catch {
+        _ => http.ClientRequest.get(target),
+    }
+}
+
+/// GET with up to 10 redirects. Like Local, an https page may redirect to http.
+pub fn fetch(url: str, timeout_ms: u64) -> http.ClientResponse needs { Web } fails { http.ClientError } {
+    Web.send(request(url, timeout_ms), true)?
+}
+
+/// The body as text, gunzipped when the server sent gzip.
+pub fn body_text(r: http.ClientResponse) -> str {
+    let enc = std.text.lower(r.header("Content-Encoding") ?? "")
+    if enc.contains("gzip") {
+        let raw = std.compress.gzip.decompress(r.bytes(), MAX_BODY * 2) catch { _ => return std.text.from_utf8_lossy(r.bytes()) }
+        return std.text.from_utf8_lossy(raw.view_of())
+    }
+    std.text.from_utf8_lossy(r.bytes())
+}
+
+priv fn v4_never(a: u32) -> bool {
+    (a >> 16) == 0xa9fe || a == 0x646464c8
+}
+
+/// Link-local and cloud metadata addresses (169.254.0.0/16, 100.100.100.200, fe80::/10), refused
+/// whatever the network policy, as Firecrawl Local's guard does.
+pub fn never_reachable(addr: str) -> bool {
+    match http.parse_ip(addr) {
+        .None => false,
+        Option.Some { value: http.Ip.V4 { addr } } => v4_never(addr),
+        Option.Some { value: http.Ip.V6 { hi, lo } } => {
+            if hi == 0 && ((lo >> 32) == 0xffff || (lo >> 32) == 0) {
+                v4_never((lo & 0xffffffff).to_u32())
+            } else if hi == 0x0064ff9b00000000 && (lo >> 32) == 0 {
+                v4_never((lo & 0xffffffff).to_u32())
+            } else {
+                (hi >> 54) == 0x3fa
+            }
+        },
+    }
+}
+
+/// Drops link-local and metadata addresses from every lookup, so no policy can reach them.
+pub layer Guarded: http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let all = http.HostLookup.resolve(host)?
+        let kept: Vec<str> = []
+        for a in all {
+            if !never_reachable(a) { kept.push(a.clone()) }
+        }
+        if kept.len() == 0 {
+            fail http.FetchError.PrivateAddress { host: host.clone(), addr: "link-local or metadata" }
+        }
+        kept
+    }
+}
+
+/// The program's way out to the network. `follow` takes up to 10 redirects.
+pub shareable service Web {
+    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError };
+}
+
+priv fn send_direct(req: http.ClientRequest, follow: bool) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
+    if follow { http.execute_with_redirects(req, http.RedirectConfig { allow_https_downgrade: true })? } else { http.Client.execute(req)? }
+}
+
+/// Sends through the ambient client.
+pub layer Direct: Web needs { http.Client } {
+    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } { send_direct(req, follow)? }
+}
+
+/// Sends through the ambient client, then through the outer `Web` when a site's certificate comes
+/// from an authority this client does not know, such as a company proxy's.
+pub layer OrOuter: Web needs { http.Client, Web } {
+    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } {
+        send_direct(req, follow) catch {
+            http.ClientError.Request { kind: http.RequestError.Tls { kind: .UnknownCa, .. }, .. } => Web.send(req, follow)?,
+            e => fail e,
+        }
+    }
+}
+
+/// Mozilla's roots, compiled in. Asking the macOS Keychain costs more than the rest of a scrape.
+pub layer BuiltInRoots: std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(MOZILLA_ROOTS)
+        std.sys.RootSource.Pem { bytes }
+    }
+}
