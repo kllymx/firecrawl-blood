@@ -297,7 +297,7 @@ priv fn Manners.admit(mut m: Manners, url: str, delay_ms: u64, ignore_robots: bo
 /// Scrapes each hit with the normal scrape and its limits, one page at a time with `delay_ms`
 /// (or the site's Crawl-delay) between two on the same host. robots.txt is asked before every
 /// request, the ones a redirect leads to included.
-pub fn scrape_hits(hits: Vec<Hit>, main_only: bool, timeout_ms: u64, delay_ms: u64, ignore_robots: bool, cloud: CloudCfg) -> Vec<HitPage> needs { Web, Pdf, std.sys.Clock } {
+pub fn scrape_hits(hits: Vec<Hit>, main_only: bool, timeout_ms: u64, delay_ms: u64, ignore_robots: bool, cloud: CloudCfg, js: JsOpts) -> Vec<HitPage> needs { Web, Pdf, Browser, std.sys.Clock } {
     let out: Vec<HitPage> = []
     let m = Manners { robots: Map.new(), next_ns: Map.new() }
     let end = std.sys.Clock.now() + HITS_MAX_MS * 1_000_000
@@ -307,7 +307,7 @@ pub fn scrape_hits(hits: Vec<Hit>, main_only: bool, timeout_ms: u64, delay_ms: u
         for _ in 0..11 {
             if std.sys.Clock.now() >= end { page = HitPage { error: "not reached: the search took too long" }; break }
             if !m.admit(at, delay_ms, ignore_robots) { page = HitPage { skipped: "robots.txt" }; break }
-            let got = get_page(at, timeout_ms, false)
+            let got = get_page(at, timeout_ms, js, false)
             if got.error.len() == 0 && got.response.status >= 300 && got.response.status < 400 && got.response.header("Location") is .Some(to) {
                 at = (std.url.resolve(at, to) catch { _ => { page = HitPage { error: "bad redirect" }; break } }).href()
                 continue

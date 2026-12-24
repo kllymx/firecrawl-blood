@@ -275,7 +275,7 @@ priv fn with_url(req: http.ClientRequest, url: str) -> http.ClientRequest {
     out
 }
 
-priv fn origin_of(url: str) -> str {
+pub fn origin_of(url: str) -> str {
     let u = std.url.parse(url) catch { _ => return "" }
     u.origin()
 }

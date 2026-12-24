@@ -74,7 +74,7 @@ priv fn polite_site() -> http.ClientStubConfig {
 }
 
 test "crawl include and exclude apply to what is queued, not to the start page" {
-    provide { std.sys.Host, http.Client.Stub(polite_site()), Direct, PdfOff("off"), std.tasks.PoolTasks } {
+    provide { NoBrowser, std.sys.Host, http.Client.Stub(polite_site()), Direct, PdfOff("off"), std.tasks.PoolTasks } {
         let r = crawl_site("https://e.com/", CrawlOpts { concurrency: 2, include: ["/guide/*"] })
         assert r.pages.len() == 3
         let r2 = crawl_site("https://e.com/", CrawlOpts { concurrency: 2, exclude: ["/guide/*"] })
@@ -85,7 +85,7 @@ test "crawl include and exclude apply to what is queued, not to the start page" 
 }
 
 test "a crawl into a directory writes pages as they finish and a journal, and can be resumed" {
-    provide { std.sys.Host, http.Client.Stub(polite_site()), Direct, PdfOff("off"), std.tasks.PoolTasks } {
+    provide { NoBrowser, std.sys.Host, http.Client.Stub(polite_site()), Direct, PdfOff("off"), std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new() catch { _ => return }
         let out = dir.path()
         let first = crawl_site("https://e.com/", CrawlOpts { concurrency: 1, limit: 2, out: out.clone() })

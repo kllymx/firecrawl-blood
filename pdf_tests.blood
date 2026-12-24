@@ -58,32 +58,32 @@ test "files that are not readable PDFs are refused with a reason" {
 }
 
 test "scrape returns a PDF as text, with a title" {
-    provide { std.sys.Host } {
+    provide { NoBrowser, std.sys.Host } {
         let setup = pdf_setup()
         provide { http.Client.Stub(pdf_site()), Direct, Poppler(setup.exe, setup.problem, 60, 1048576) } {
-            let s = scrape_url("https://e.com/plan.pdf", true, 5000, CloudCfg { on: false })
+            let s = scrape_url("https://e.com/plan.pdf", true, 5000, CloudCfg { on: false }, JsOpts {})
             assert s.ok
             assert s.source == "local"
             assert s.markdown.contains("Antwerpen (Belgium)")
             assert s.title == "plan"
             assert s.data_json.contains("\"contentType\":\"application/pdf\"")
             // the magic bytes are enough when the server labels it wrongly
-            let s2 = scrape_url("https://e.com/mislabelled", true, 5000, CloudCfg { on: false })
+            let s2 = scrape_url("https://e.com/mislabelled", true, 5000, CloudCfg { on: false }, JsOpts {})
             assert s2.ok && s2.markdown.contains("Language")
         }
     }
 }
 
 test "scrape says why when PDFs are off" {
-    provide { http.Client.Stub(pdf_site()), Direct, PdfOff("pdftotext is not installed") } {
-        let s = scrape_url("https://e.com/plan.pdf", true, 5000, CloudCfg { on: false })
+    provide { NoBrowser, http.Client.Stub(pdf_site()), Direct, PdfOff("pdftotext is not installed") } {
+        let s = scrape_url("https://e.com/plan.pdf", true, 5000, CloudCfg { on: false }, JsOpts {})
         assert !s.ok
         assert s.error.contains("pdftotext is not installed")
     }
 }
 
 test "crawl turns linked PDFs into pages, unless asked not to" {
-    provide { std.sys.Host } {
+    provide { NoBrowser, std.sys.Host } {
         let setup = pdf_setup()
         provide { http.Client.Stub(pdf_site()), Direct, Poppler(setup.exe, setup.problem, 60, 1048576), std.tasks.PoolTasks } {
             let r = crawl_site("https://e.com/", CrawlOpts { concurrency: 2 })

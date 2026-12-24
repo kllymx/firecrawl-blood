@@ -26,6 +26,11 @@ crawl or map follows: * matches anything, matched on the path and query (/guide/
 whole URL when the pattern starts with http. --out DIR writes pages as they finish and keeps a journal;
 --resume continues an interrupted crawl from it.
 
+JavaScript (off by default; scrape, crawl, search --scrape, serve): --js loads each page in a local
+Chromium with its sandbox on, --wait-for MS waits longer after it loads
+(and turns --js on), --browser PATH (or
+FCB_CHROMIUM) picks the browser. With serve, --js allows {\"js\": true} and {\"waitFor\": MS}.
+
 TLS options (any command): --ca-file FILE (repeatable; also FCB_CA_FILE=a.pem:b.pem) adds
 certificate authorities to the trusted ones, for servers that send an incomplete chain;
 --tls12-no-ems DOMAIN (repeatable; FCB_TLS12_NO_EMS=a.org,b.org) accepts TLS 1.2 without
@@ -66,6 +71,9 @@ priv struct Args {
     no_sitemap: bool = false
     resume: bool = false
     ca_files: Vec<str> = []
+    js: bool = false
+    wait_ms: u64 = 0
+    browser: str = ""
     search: str = ""
     repeat: u64 = 1
     port: u16 = 3002
@@ -108,6 +116,9 @@ priv fn parse_args(argv: Vec<str>) -> Args {
         else if x == "--no-pdf" { a.no_pdf = true }
         else if x == "--no-sitemap" { a.no_sitemap = true }
         else if x == "--resume" { a.resume = true }
+        else if x == "--js" { a.js = true }
+        else if x == "--wait-for" && has_next { a.js = true; a.wait_ms = num_flag(mut a, x, next, JS_MAX_WAIT_MS); i += 1 }
+        else if x == "--browser" && has_next { a.browser = next.clone(); i += 1 }
         else if x == "--delay" && has_next { a.delay_ms = num_flag(mut a, x, next, MS_MAX); i += 1 }
         else if x == "--per-domain" && has_next { a.per_domain = std.num.max(num_flag(mut a, x, next, 64), 1); i += 1 }
         else if x == "--include" && has_next { a.include.push(next.clone()); i += 1 }
@@ -165,7 +176,9 @@ pub fn envelope(s: Scraped) -> str {
     out
 }
 
-priv fn cmd_scrape(a: Args) -> u8 needs { Web, Pdf, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+priv fn js_of(a: Args) -> JsOpts { JsOpts { on: a.js, wait_ms: a.wait_ms } }
+
+priv fn cmd_scrape(a: Args) -> u8 needs { Web, Pdf, Browser, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let cloud = cloud_cfg()
     let failed = false
     let parts: Vec<str> = []
@@ -177,7 +190,7 @@ priv fn cmd_scrape(a: Args) -> u8 needs { Web, Pdf, std.sys.Stdio, std.sys.Env, 
         let at = std.num.max(next_ns.lookup(h) ?? 0, now)
         pause_ns(at - now)
         next_ns.insert(h, at + a.delay_ms * 1_000_000)
-        let s = scrape_url(u, !a.full, a.timeout_ms, cloud)
+        let s = scrape_url(u, !a.full, a.timeout_ms, cloud, js_of(a))
         if !s.ok { failed = true }
         if a.markdown {
             if s.warning.len() > 0 { std.sys.Stdio.eprintln("warning: ${s.warning}") }
@@ -212,7 +225,7 @@ priv fn cmd_map(a: Args) -> u8 needs { std.sys.Clock, Web, std.sys.Stdio } {
     0
 }
 
-priv fn cmd_crawl(a: Args) -> u8 needs { Web, Pdf, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn cmd_crawl(a: Args) -> u8 needs { Web, Pdf, Browser, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let o = CrawlOpts {
         limit: if a.limit == 0 { 100 } else { a.limit },
         max_depth: a.max_depth,
@@ -229,6 +242,7 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, Pdf, std.sys.Stdio, std.sys.Fs, st
         no_sitemap: a.no_sitemap,
         out: a.out.clone(),
         resume: a.resume,
+        js: js_of(a),
     }
     if a.resume && a.out.len() == 0 { std.sys.Stdio.eprintln("--resume needs --out DIR"); return 2 }
     let t0 = std.sys.Clock.now()
@@ -266,7 +280,7 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, Pdf, std.sys.Stdio, std.sys.Fs, st
     0
 }
 
-priv fn cmd_search(a: Args) -> u8 needs { Web, Pdf, Searx, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+priv fn cmd_search(a: Args) -> u8 needs { Web, Pdf, Searx, Browser, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let q = std.text.join(a.targets, " ")
     let limit = if a.limit == 0 { 5 } else { std.num.min(a.limit, 50) }
     let out = Searx.query(SearchReq { query: q, limit, site: a.site.clone(), lang: a.lang.clone(), full: a.full_text })
@@ -275,7 +289,7 @@ priv fn cmd_search(a: Args) -> u8 needs { Web, Pdf, Searx, std.sys.Stdio, std.sy
         return 1
     }
     let pages: Vec<HitPage> = []
-    if a.scrape_hits { pages = scrape_hits(out.hits, !a.full, a.timeout_ms, a.delay_ms, a.ignore_robots, cloud_cfg()) }
+    if a.scrape_hits { pages = scrape_hits(out.hits, !a.full, a.timeout_ms, a.delay_ms, a.ignore_robots, cloud_cfg(), js_of(a)) }
     if a.json_out {
         say(search_json(out, pages))
         say("\n")
@@ -299,7 +313,7 @@ priv fn cmd_file(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-priv fn run(a: Args) -> u8 needs { Web, Pdf, Searx, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn run(a: Args) -> u8 needs { Web, Pdf, Searx, Browser, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     if a.cmd == "--version" || a.cmd == "version" { say("fcb ${VERSION}\n"); return 0 }
     if a.cmd.len() == 0 || a.cmd == "help" || a.cmd == "--help" || a.cmd == "-h" { say(HELP); return 0 }
     if a.bad.len() > 0 { std.sys.Stdio.eprintln(a.bad); say(HELP); return 2 }
@@ -315,9 +329,10 @@ priv fn run(a: Args) -> u8 needs { Web, Pdf, Searx, std.sys.Stdio, std.sys.Fs, s
     2
 }
 
-/// Everything below the network policy: the client the command talks through, PDFs and search.
-priv fn with_client(a: Args, allow_private: bool, no_ems: Vec<str>, extra: std.bytes.Bytes) -> u8
-    needs { http.HostLookup, std.sys.Host, std.tasks.Tasks } {
+/// Everything below the network policy: the client the command talks through, PDFs, search, and the
+/// browser when there is one.
+priv fn with_client(a: Args, allow_private: bool, no_ems: Vec<str>, extra: std.bytes.Bytes, browser: BrowserSetup) -> u8
+    needs { PublicWeb, http.HostLookup, std.sys.Host, std.tasks.Tasks } {
     let cfg = client_config(allow_private)
     let keychain = (std.os.env("FCB_KEYCHAIN") catch { _ => "" }) == "1"
     let pdf = pdf_setup()
@@ -330,12 +345,17 @@ priv fn with_client(a: Args, allow_private: bool, no_ems: Vec<str>, extra: std.b
     let search_delay = std.num.min(std.num.parse_u64(std.os.env("FCB_SEARCH_DELAY_MS") catch { _ => "" }) ?? 2000, MS_MAX)
     provide { http.Client.Reactor(cfg), Direct } {
         provide { Tls12Fallback(allow_private, no_ems), SearxNG(searx_base, search_delay), Poppler(pdf.exe, pdf.problem, pdf.timeout_s, pdf.max_text) } {
-            if keychain || !(std.os.target() is .MacOs) { return run(a) }
+            if keychain || !(std.os.target() is .MacOs) { return with_browser(a, browser) }
             provide { BuiltInRoots, ExtraRoots(extra, false), http.Client.Reactor(cfg), OrOuter } {
-                provide { Tls12Fallback(allow_private, no_ems), SearxNG(searx_base, search_delay) } { run(a) }
+                provide { Tls12Fallback(allow_private, no_ems), SearxNG(searx_base, search_delay) } { with_browser(a, browser) }
             }
         }
     }
+}
+
+priv fn with_browser(a: Args, browser: BrowserSetup) -> u8 needs { Web, PublicWeb, Pdf, Searx, std.sys.Host, std.tasks.Tasks } {
+    let places = if a.cmd == "serve" { JS_PLACES_SERVE } else { JS_PLACES }
+    if a.js { provide { Chromium(browser, places) } { run(a) } } else { provide { NoBrowser } { run(a) } }
 }
 
 priv fn client_config(allow_private: bool) -> http.ClientReactorConfig {
@@ -368,7 +388,25 @@ pub fn main() -> u8 {
             }
         }
         provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, ExtraRoots(extra, (std.os.env("FCB_KEYCHAIN") catch { _ => "" }) == "1") } {
-            with_client(a, allow_private, no_ems, extra)
+            let browser = browser_setup(a.browser)
+            if !a.js { provide { NoPublicWeb } { return with_client(a, allow_private, no_ems, extra, browser) } }
+            if browser.exe.len() == 0 { std.sys.Stdio.eprintln(browser.problem); return 2 }
+            if std.os.target() is .MacOs && (std.os.env("FCB_KEYCHAIN") catch { _ => "" }) != "1" {
+                // As in `with_client`: the built-in list first, the Keychain for the rest.
+                let cfg = client_config(false)
+                provide { http.Client.Reactor(cfg), Direct } { provide { Tls12Fallback(false, no_ems) } {
+                    provide { BuiltInRoots, ExtraRoots(extra, false), http.Client.Reactor(cfg), OrOuter } {
+                        provide { Tls12Fallback(false, no_ems), PublicOnly } {
+                            // The command's own client starts from the system's roots again.
+                            provide { std.sys.Host, ExtraRoots(extra, false) } { return with_client(a, allow_private, no_ems, extra, browser) }
+                        }
+                    }
+                } }
+            }
+            // A second client, for what pages ask for: it never reaches a private address.
+            provide { http.Client.Reactor(client_config(false)), Direct, Tls12Fallback(false, no_ems), PublicOnly } {
+                with_client(a, allow_private, no_ems, extra, browser)
+            }
         }
     }
 }

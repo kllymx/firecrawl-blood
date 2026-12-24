@@ -1,0 +1,61 @@
+namespace fcb
+
+/// Feeds `Fetch.requestPaused` for a document or a script's request, and answers whether the
+/// request that goes out is under the command's own policy.
+priv fn paused(mut l: Load, kind: str, url: str) -> bool needs { std.sys.Clock } {
+    let v = std.json.Value.parse("{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"r\",\"frameId\":\"F\",\"resourceType\":\"$kind\",\"request\":{\"method\":\"GET\",\"url\":\"$url\",\"headers\":{}}}}") catch { _ => return true }
+    l.event(v, true)
+    let n = l.waiting.len()
+    if n == 0 { return false }
+    l.waiting[n - 1].open
+}
+
+priv fn load_from(home: str) -> Load {
+    Load { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), given: Map.new(), home: home.clone(), frame: "F" }
+}
+
+test "a page's own private origin is open to it, and to nobody after it leaves" {
+    provide { std.sys.Host } {
+        let l = load_from("http://localhost:3000")
+        assert paused(mut l, "Document", "http://localhost:3000/")
+        assert paused(mut l, "XHR", "http://localhost:3000/api")
+        assert !paused(mut l, "XHR", "http://localhost:3001/api")
+        assert !paused(mut l, "XHR", "http://127.0.0.1:3000/api")
+        assert !paused(mut l, "Document", "https://example.org/")
+        // the public page asks for the place it came from, and even goes back to it
+        assert !paused(mut l, "XHR", "http://localhost:3000/secret")
+        assert !paused(mut l, "Document", "http://localhost:3000/")
+        assert !paused(mut l, "XHR", "http://localhost:3000/secret")
+        let p = load_from("")
+        assert !paused(mut p, "Document", "https://example.org/")
+        assert !paused(mut p, "XHR", "http://localhost/")
+    }
+}
+
+test "only names that no DNS answer can change count as private" {
+    for h in ["localhost", "LOCALHOST.", "a.localhost", "127.0.0.1", "192.168.1.1", "10.0.0.1", "[::1]", "::1"] { assert names_private_host(h) }
+    for h in ["example.org", "localhost.example.org", "notlocalhost", "8.8.8.8", ""] { assert !names_private_host(h) }
+}
+
+test "what is lent to requests never adds up to more than the page's limit" {
+    provide { std.sys.Host } {
+        let l = load_from("")
+        let jobs: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+        for i in 0..50 { let _ = paused(mut l, "XHR", "https://example.org/$i") }
+        l.dispatch(jobs, std.u64.MAX)
+        assert l.inflight == 6 && l.waiting.len() == 44
+        assert l.reserved <= JS_MAX_BYTES
+        l.bytes = JS_MAX_BYTES
+        l.inflight = 0
+        l.reserved = 0
+        l.dispatch(jobs, std.u64.MAX)
+        assert l.inflight == 0 && l.waiting.len() == 0
+        jobs.release()
+    }
+}
+
+test "why a browser would not start is said plainly" {
+    assert launch_problem("[1:FATAL:zygote_host_impl_linux.cc] No usable sandbox! try --no-sandbox", "/x/chrome").contains("AppArmor")
+    assert launch_problem("", "/x/chrome") == ""
+    for a in browser_args("/x/chrome", "/tmp/d") { assert !a.contains("no-sandbox") }
+}

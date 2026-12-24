@@ -58,7 +58,7 @@ The cloud request includes the full URL (including query parameters), Markdown f
 - **Strict HTTP/1.1 parser.** Some servers' replies are rejected as malformed (`bad reply at byte N`). No HTTP/2 client.
 - **IPv4 only.**
 - **PDFs are read by poppler's `pdftotext -layout`, not by fcb.** Office files are still not read locally.
-- **No JavaScript rendering.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
+- **JavaScript runs only with `--js`** (see [JavaScript](#javascript)). Without it, a JavaScript-heavy page may return incomplete Markdown without triggering a retry.
 - **The HTML-to-markdown converter is a streaming tag scanner, not a WHATWG tree builder.** That is a large part of why it is fast. It keeps a little more boilerplate than Local on some sites, leaves a few rarer named entities (`&zcaron;`, `&dstrok;`) undecoded, and slows down on absurd nesting (20,000 nested lists took 1.3 s).
 - **Pre-alpha everything.** Blood changes weekly, has no package registry, and its TLS has had no audit.
 - `blood lint` reports swallowed-error warnings (best-effort fallbacks that drop an error on purpose).
@@ -76,7 +76,7 @@ sh install.sh --version 0.0.20          # about 230 MB in ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood pkg fetch     # the http package, pinned to v0.0.20 in package.lock
-blood test          # needs pdftotext (poppler-utils); ok ... passed=53 failed=0
+blood test          # needs pdftotext (poppler-utils); ok ... passed=57 failed=0
 blood build         # writes ./fcb (optimized; about 4 s on an M5 Max, 36 s on a 4-core VM)
 ```
 
@@ -136,6 +136,48 @@ spaced by `--delay` when they share a host.
   What sitemaps and robots.txt said in the first run holds, even with `--no-sitemap` or `--ignore-robots` later. A crawl that cannot write its pages or its journal stops with an error.
 - Checks: `python3 tests/crawl_polite.py ./fcb` runs against a local site that logs every request.
 
+## JavaScript
+
+```sh
+./fcb scrape https://quotes.toscrape.com/js/ --js --markdown
+./fcb crawl https://example.com --js --wait-for 1000 --out pages
+./fcb serve --js        # then {"url": ..., "js": true} or {"url": ..., "waitFor": 1000}
+```
+
+Off unless you ask. `--js` loads each page in a local Chromium (Chrome will do) and converts the document as it stands once the
+page has loaded and gone quiet; `--wait-for MS` waits that much longer, and turns `--js` on by itself. `--browser PATH` or `FCB_CHROMIUM` names the browser, else
+the usual places are tried; fcb does not download one. It takes about a second per page.
+
+**Chromium gets no network.** It stops at every request, and fcb makes it with its own client (TLS, `--ca-file`, limits and
+all) and hands the answer back. So the network rules are the ones above, checked on the address that is dialled, with no second
+resolver to disagree with. On top of that, a page can only ask for public addresses, on the command line too; the exception is a
+start URL that itself names a private address or `localhost`, and then only for that origin and until the page leaves it: links, redirects and search results never open another. WebSocket, WebRTC, WebTransport,
+service workers, event streams, other frames, pictures, fonts and media do not load, and text inside a shadow DOM is left out; stylesheets come back empty. Scripts may GET, HEAD, POST and
+OPTIONS, no other method. A page that keeps reloading itself is read as it stands after ten documents.
+
+**The sandbox stays on.** fcb never passes `--no-sandbox`. Ubuntu 23.10 and newer keep it from working for browsers without an
+AppArmor profile, and fcb then says so. Distribution packages of Chrome bring one; for another build, save this as
+`/etc/apparmor.d/fcb-chromium` with the right path and load it with `sudo apparmor_parser -r /etc/apparmor.d/fcb-chromium`:
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+profile fcb-chromium /path/to/chrome flags=(unconfined) {
+  userns,
+}
+```
+
+A systemd *user* service with `PrivateTmp`, `ProtectHome` or `ProtectSystem` cannot run it on those systems either: they put the
+service in a namespace where AppArmor denies the sandbox.
+
+Each page gets its own browser and an empty profile in a 0700 directory, removed afterwards, also when fcb is killed. Limits:
+`--timeout` plus `--wait-for` (60 s at most), 400 requests and 64 MiB per page (8 MiB
+each for what scripts ask for), 1.5 GiB of private memory (Linux;
+`FCB_JS_MAX_MEMORY_MB` lowers it), two browsers at once; `serve` turns renders away
+when eight more are waiting. In `crawl` and `search`, a script that moves the page before it has loaded counts as a
+redirect; after that the page is kept as it is. In `crawl`, robots.txt and `--delay` govern the pages, not what
+their scripts ask for. `python3 tests/js_render.py ./fcb` runs on loopback.
+
 ## PDFs
 
 `scrape`, `crawl` and `serve` turn a PDF (by content type or `%PDF-` magic) into text with `pdftotext -layout`
@@ -181,6 +223,7 @@ or non-PEM file stops the run.
 | `html.blood` | HTML to markdown, main-content rules, metadata |
 | `crawl.blood` | robots.txt, sitemaps, `map`, the crawl worker pool |
 | `serve.blood` | `/v2/scrape` and `/v2/search` server |
+| `browser.blood` | `--js`: Chromium over a DevTools pipe, with fcb as its only way out |
 | `roots.blood` | Mozilla's CA certificates, generated by `tools/mkroots.py` |
 | `tls12.blood`, `tls12_conn.blood`, `fetch12.blood` | TLS 1.2 client and the HTTP request over it |
 | `roots_extra.blood` | `--ca-file` |

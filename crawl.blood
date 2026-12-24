@@ -473,6 +473,8 @@ pub struct CrawlOpts {
     /// that `resume` can continue after an interruption. Empty keeps the pages in memory.
     pub out: str = ""
     pub resume: bool = false
+    /// Load each page in a browser (see browser.blood).
+    pub js: JsOpts = JsOpts {}
 }
 
 pub struct CrawlPage {
@@ -574,9 +576,9 @@ priv fn retry_after(r: http.ClientResponse) -> u64 {
 
 /// Fetches and converts one job. With `again`, a site that asks to be left alone for a moment is
 /// answered with `retry_s`.
-priv fn visit(job: Job, o: CrawlOpts, again: bool) -> Visit needs { Web, Pdf } {
+priv fn visit(job: Job, o: CrawlOpts, again: bool) -> Visit needs { Web, Pdf, Browser } {
     let u = job.url.clone()
-    let g = get_page(u, 30_000, false)
+    let g = get_page(u, 30_000, o.js.clone(), false)
     if g.error.len() > 0 { return Visit { error: "$u: ${g.error}" } }
     let r = g.response.clone()
     if again && retry_after(r) > 0 { return Visit { retry_s: retry_after(r) } }
@@ -681,9 +683,16 @@ priv fn jot(mut f: Frontier, s: Site, line: str) needs { std.sys.Fs } {
     }
 }
 
+/// The options of a crawl whose pages may be private only where `start` is.
+priv fn named_opts(o: CrawlOpts, start: str) -> CrawlOpts {
+    let mine = o.clone()
+    mine.js.named = start.clone()
+    mine
+}
+
 /// The same crawl is the same start page and the same rules about what to follow.
 priv fn fingerprint(start: str, o: CrawlOpts) -> str {
-    "${canonical(wire_url(start))}|${o.max_depth}|${o.entire_domain}|${o.pdf}|${o.main_only}|${js_list(o.include)}|${js_list(o.exclude)}"
+    "${canonical(wire_url(start))}|${o.max_depth}|${o.entire_domain}|${o.pdf}|${o.main_only}|${js_list(o.include)}|${js_list(o.exclude)}${if o.js.on { "|js" } else { "" }}"
 }
 
 /// The text of a crawled page as a file: front matter, then the markdown.
@@ -797,7 +806,7 @@ priv fn take_turn(m: std.sync.Mutex<Frontier>, delay_ns: u64) needs { std.sys.Cl
     }
 }
 
-priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web, Pdf, std.sys.Clock, std.sys.Fs } {
+priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web, Pdf, Browser, std.sys.Clock, std.sys.Fs } {
     loop {
         let i = ch.recv() catch { _ => break }
         // After a failed write, what was already handed out is dropped unfetched.
@@ -908,7 +917,7 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
 /// Crawls from `start` with up to `o.concurrency` workers (and no more than `o.per_domain`). Each
 /// one fetches a page, converts it on its own thread and queues the links it finds, at most one
 /// request starting per `o.delay_ms`. Pages come back in the order they were queued.
-pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, Pdf, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, Pdf, Browser, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if o.out.len() == 0 { return crawl_from(start, o, "") }
     // One crawl at a time in a directory, checked before the first request. The lock goes with the
     // descriptor, so a crawl that was killed leaves none behind.
@@ -923,7 +932,7 @@ pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, Pdf, st
     out
 }
 
-priv fn crawl_from(start: str, o: CrawlOpts, journal: str) -> CrawlOutcome needs { Web, Pdf, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn crawl_from(start: str, o: CrawlOpts, journal: str) -> CrawlOutcome needs { Web, Pdf, Browser, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let seed = std.url.parse(start) catch { std.Malformed { .. } => return CrawlOutcome { errors: ["bad url $start"] } }
     let origin = seed.origin()
     let robots = if o.ignore_robots { Robots {} } else { load_robots(origin) }
@@ -944,7 +953,7 @@ priv fn crawl_from(start: str, o: CrawlOpts, journal: str) -> CrawlOutcome needs
             if prior.fatal.len() > 0 { return CrawlOutcome { fatal: prior.fatal.clone() } }
         }
     }
-    let s = Site { host: host_key(start), path: seed.path.clone(), prefix: scope_prefix(seed.path), robots, o: o.clone(), delay_ns: delay_ms * 1_000_000, journal: journal.clone() }
+    let s = Site { host: host_key(start), path: seed.path.clone(), prefix: scope_prefix(seed.path), robots, o: named_opts(o, start), delay_ns: delay_ms * 1_000_000, journal: journal.clone() }
     let f = Frontier { raw: [], visited: [], names: Map.new() }
     // How many sitemap addresses are queued in one run. Many may be dead, and `limit` counts pages.
     let queued_max = o.limit * 4
@@ -991,7 +1000,9 @@ priv fn crawl_from(start: str, o: CrawlOpts, journal: str) -> CrawlOutcome needs
     let ch: std.sync.Channel<u64> = std.sync.Channel.unbounded()
     dispatch(mut f, ch, o.limit)
     let m = std.sync.Mutex.new(f)
-    let workers_n = std.num.max(1, std.num.min(o.concurrency, o.per_domain))
+    // Browsers are few, and a worker without one would only stand in line.
+    let most = if o.js.on { std.num.min(o.per_domain, JS_BROWSERS) } else { o.per_domain }
+    let workers_n = std.num.max(1, std.num.min(o.concurrency, most))
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0..workers_n { workers.push(fork { crawl_worker(m, ch, s) }) }

@@ -47,7 +47,7 @@ pub fn looks_blocked(status: u64, md: str) -> bool {
     status == 401 || status == 403 || status == 407 || status == 429 || status == 503 || looks_like_bot_check(md)
 }
 
-priv fn is_text_type(ctype: str) -> bool {
+pub fn is_text_type(ctype: str) -> bool {
     let l = std.text.lower(ctype)
     l.len() == 0 || l.contains("html") || l.contains("text/") || l.contains("xml")
 }
@@ -62,29 +62,36 @@ pub fn page_of(body: str, ctype: str, url: str, main_only: bool, want_links: boo
 pub struct Got {
     pub response: http.ClientResponse
     pub error: str = ""
+    /// The local browser failed, which says nothing about the site.
+    pub no_browser: bool = false
 }
 
-/// Gets `url`. `follow: false` hands a redirect back.
-pub fn get_page(url: str, timeout_ms: u64, follow: bool) -> Got needs { Web } {
+/// Gets `url`, in a browser when `js` is on. `follow: false` hands a redirect back.
+pub fn get_page(url: str, timeout_ms: u64, js: JsOpts, follow: bool) -> Got needs { Web, Browser } {
     let none = http.ClientResponse { status: 0 }
+    if js.on {
+        let r = Browser.render(url, timeout_ms, js, follow) catch { JsError { detail, browser } => return Got { response: none, error: detail, no_browser: browser } }
+        return Got { response: r }
+    }
     let r = Web.send(request(url, timeout_ms), follow) catch { e => return Got { response: none, error: std.text.show(e) } }
     Got { response: r }
 }
 
-/// Scrapes `url` here, and through Firecrawl cloud when this machine was refused and `cloud` is on.
-pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -> Scraped needs { Web, Pdf } {
-    scrape_got(url, get_page(url, timeout_ms, true), main_only, cloud)
+/// Scrapes `url` here (in a browser when `js` is on), and through Firecrawl cloud when this machine was refused and `cloud` is on.
+pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg, js: JsOpts) -> Scraped needs { Web, Pdf, Browser } {
+    scrape_got(url, get_page(url, timeout_ms, JsOpts { on: js.on, wait_ms: js.wait_ms, named: url.clone() }, true), main_only, cloud)
 }
 
 /// The rest of a scrape, for a page already asked for.
 pub fn scrape_got(url: str, got: Got, main_only: bool, cloud: CloudCfg) -> Scraped needs { Web, Pdf } {
     let local_err = got.error.clone()
+    let no_browser = got.no_browser
     let r = got.response.clone()
     if local_err.len() == 0 {
         // The PDF test and the converter both want the bytes the server meant, not their gzip.
         if plain_body(r, MAX_BODY * 2) is .Some(b) { r = with_plain_body(r, b) } else { local_err = "the compressed body is damaged or too large" }
     }
-    let refused = local_err.contains("not allowed") || local_err.contains("bad url")
+    let refused = no_browser || local_err.contains("not allowed") || local_err.contains("bad url")
     let blocked = local_err.len() > 0 && !refused
     let doc = Scraped {}
     let status = r.status.to_u64()

@@ -2,7 +2,7 @@
 namespace fcb
 
 pub const VERSION: str = "0.3.0"
-priv const UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 FirecrawlBlood/0.3.0 (+https://firecrawl.dev/local)"
+pub const UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 FirecrawlBlood/0.3.0 (+https://firecrawl.dev/local)"
 priv const ACCEPT: str = "text/html,application/xhtml+xml,application/xml;q=0.9,text/markdown;q=0.9,*/*;q=0.8"
 pub const MAX_BODY: u64 = 33554432
 
