@@ -25,8 +25,27 @@ priv layer ApiRoutes: http.Exchange {
 /// Runs each scrape on a worker thread, so a slow site holds up nobody else.
 priv layer ScrapeApi(cloud: CloudCfg): http.WorkerHandler needs { Web } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if !local_caller(req.header("Host") ?? "", req.header("Origin") ?? "") {
+            return http.Outcome.Reply(json_reply(403, "{\"success\":false,\"error\":\"only programs on this machine may use this server: the Host or Origin header names another site\"}"))
+        }
         http.Outcome.Reply(answer(std.text.from_utf8_lossy(req.body_bytes()), cloud))
     }
+}
+
+/// Whether a request looks like it came from a program here and not from a web page in the user's
+/// browser: a page sends its own Origin, and one that rebound its name to 127.0.0.1 sends its Host.
+pub fn local_caller(host: str, origin: str) -> bool {
+    let from = std.text.lower(origin)
+    let page = if from.starts_with("http://") { from[7..].clone() } else if from.starts_with("https://") { from[8..].clone() } else { from.clone() }
+    // HTTP/1.0 programs may send no Host; browsers always do.
+    (host.len() == 0 || local_name(std.text.lower(host))) && (from.len() == 0 || local_name(page))
+}
+
+priv fn local_name(authority: str) -> bool {
+    if authority == "[::1]" || authority.starts_with("[::1]:") { return true }
+    let colon = authority.find(":") ?? authority.len()
+    let name = authority[..colon].clone()
+    name == "localhost" || name == "localhost." || name == "127.0.0.1"
 }
 
 priv fn answer(text: str, cloud: CloudCfg) -> http.Response needs { Web } {
