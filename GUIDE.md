@@ -20,9 +20,9 @@ export FIRECRAWL_CLOUD=off
 ./fcb serve --port 3002                          # POST /v2/scrape (and /v1/scrape) on 127.0.0.1
 ```
 
-Flags follow Local's: `--limit` (crawl 100, map 5000), `--max-depth`, `--entire-domain`, `--concurrency` (8, max 64), `--out`, `--ignore-robots`, `--timeout MS`, `--public-only`.
+Flags follow Local's: `--limit` (crawl 100, map 5000), `--max-depth`, `--entire-domain`, `--concurrency` (8, max 64), `--out`, `--ignore-robots`, `--timeout MS`, `--public-only`. Beyond Local, see [Polite crawling](#polite-crawling).
 
-`crawl` runs `--concurrency` workers. Each one fetches a page, converts it and queues its links, and pages come back in queue order. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses. Without `--out` it prints one JSON document with every page.
+`crawl` runs `--concurrency` workers. Each one fetches a page, converts it and queues its links. Without `--out`, pages come back in queue order. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, named as Local does but numbered as they finish. Without `--out` it prints one JSON document with every page.
 
 `serve` runs up to 32 scrapes at once and answers the Firecrawl SDKs. With the Python SDK:
 
@@ -34,7 +34,7 @@ print(fc.scrape("https://example.com/").markdown[:200])
 
 ## Firecrawl Cloud fallback
 
-By default, `scrape` and `serve` can retry a page through Firecrawl Cloud after a connection failure, a bot check, or a response that fcb can't parse locally, such as a PDF. Cloud results carry `"source": "firecrawl-cloud"`. `crawl` and `map` don't use that fallback.
+By default, `scrape` and `serve` can retry a page through Firecrawl Cloud after a connection failure, a bot check, or a response that fcb can't parse locally, such as an Office file or a PDF that `pdftotext` could not read (it is missing, the file is damaged, encrypted or only has scanned pages, or a limit was hit). Cloud results carry `"source": "firecrawl-cloud"`. `crawl` and `map` don't use that fallback.
 
 | Variable | Effect |
 |---|---|
@@ -47,19 +47,21 @@ The cloud request includes the full URL (including query parameters), Markdown f
 ## Safety
 
 - Cloud metadata and link-local addresses (169.254.0.0/16, 100.100.100.200, fe80::/10, and their IPv4-mapped forms) are always refused, after DNS resolution.
-- `serve` listens on 127.0.0.1 only and has no client authentication. Don't expose it to the network. It refuses localhost and private network targets unless you pass `--allow-private`.
+- `serve` listens on 127.0.0.1 only and has no client authentication. Don't expose it to the network. It refuses localhost and private network targets unless you pass `--allow-private`, and requests that come from a web page: an `Origin` or `Host` that is not this machine gets a 403.
 - On the command line, `scrape`, `crawl` and `map` can reach your LAN, as Local's do. `--public-only` turns that off.
-- **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA.
+- Sitemaps are read only from the site being crawled, whoever names them: robots.txt, a redirect or a sitemap index.
+- **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA. Without `FCB_KEYCHAIN=1`, a server that speaks only TLS 1.2 is checked against the list and `--ca-file`, not against the Keychain; that variable does not go together with `--ca-file`.
 
 ## Limits
 
-- **TLS 1.3 only.** TLS 1.2-only sites fail locally. Cloud fallback may help for `scrape` and `serve`.
+- **TLS 1.3 first, TLS 1.2 as a fallback** (see [TLS 1.2](#tls-12-and-extra-certificate-authorities)). Only ECDHE suites with AES-GCM or ChaCha20-Poly1305; servers that offer only CBC, RC4 or static-RSA suites still fail.
 - **Strict HTTP/1.1 parser.** Some servers' replies are rejected as malformed (`bad reply at byte N`). No HTTP/2 client.
 - **IPv4 only.**
-- **No JavaScript rendering, PDFs or Office files locally.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
+- **PDFs are read by poppler's `pdftotext -layout`, not by fcb.** Office files are still not read locally.
+- **No JavaScript rendering.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
 - **The HTML-to-markdown converter is a streaming tag scanner, not a WHATWG tree builder.** That is a large part of why it is fast. It keeps a little more boilerplate than Local on some sites, leaves a few rarer named entities (`&zcaron;`, `&dstrok;`) undecoded, and slows down on absurd nesting (20,000 nested lists took 1.3 s).
 - **Pre-alpha everything.** Blood changes weekly, has no package registry, and its TLS has had no audit.
-- `blood lint` reports 18 swallowed-error warnings (best-effort fallbacks that drop an error on purpose) and one export used only by a test.
+- `blood lint` reports swallowed-error warnings (best-effort fallbacks that drop an error on purpose).
 
 ## Build from source
 
@@ -74,11 +76,68 @@ sh install.sh --version 0.0.20          # about 230 MB in ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood pkg fetch     # the http package, pinned to v0.0.20 in package.lock
-blood test          # ok ... passed=17 failed=0
+blood test          # needs pdftotext (poppler-utils); ok ... passed=47 failed=0
 blood build         # writes ./fcb (optimized; about 4 s on an M5 Max, 36 s on a 4-core VM)
 ```
 
 On a pre-Haswell x86-64 CPU, build with `BLOOD_CPU=generic blood build`.
+
+## Polite crawling
+
+`--delay MS` leaves that long between the starts of two requests of a crawl (robots.txt aside) and `--per-domain N` caps the connections open to the
+site; both are off by default (`--delay 500 --per-domain 2` is a gentle pace). A `Crawl-delay` in robots.txt raises the pause (up to 30 s) and says so; sitemaps are paced like pages (in `crawl`; `map` does not pause). A 429 or 503 with `Retry-After` of up to 60 s
+stops the whole crawl for that long, and the page is asked for once more. `robots.txt` is obeyed unless `--ignore-robots`, in `map` too. Several pages given to `scrape` are
+spaced by `--delay` when they share a host.
+
+- `--include PATTERN` / `--exclude PATTERN` (repeatable, also in `map`): `*` matches any run of characters, case is ignored,
+  the pattern is matched on the path with its query (`/guide/*`, `*.pdf`, `*lang=en`), or on the whole URL when it starts with
+  `http`. An exclude always wins; with includes, a URL must match one. They filter what is queued, never the start page
+  or where it redirects; robots.txt covers that one too. A final slash makes no difference: `/guide/*` is for `/guide` as well.
+- Sitemaps are read (plain, index and `.xml.gz`, `Sitemap:` lines from robots.txt and `/sitemap.xml`) and seed the crawl, up to 50 files and
+  50,000 addresses, until there are four wanted ones for each page of `--limit`;
+  `--no-sitemap` turns that off.
+- `--out DIR` writes each page as it finishes (`0001-host_path.md`, numbered in completion order) with a journal,
+  `DIR/.fcb-crawl.jsonl`. After an interruption (even `kill -9`) `--resume` continues: finished pages are not fetched again, the
+  queue and the robots-skipped list come back from the journal, numbering carries on. Pages that failed are not retried, except those
+  that could not be written. One crawl at a time may use a directory.
+  Without `--resume`, a directory that already holds a journal is refused; a journal of another start URL, depth, filters
+  or page options is refused too; `--limit` may change, and up to 20,000 sitemap addresses are kept for that (so a crawl with `--out` may read more sitemaps than its limit needs).
+  What sitemaps and robots.txt said in the first run holds, even with `--no-sitemap` or `--ignore-robots` later. A crawl that cannot write its pages or its journal stops with an error.
+- Checks: `python3 tests/crawl_polite.py ./fcb` runs against a local site that logs every request.
+
+## PDFs
+
+`scrape`, `crawl` and `serve` turn a PDF (by content type or `%PDF-` magic) into text with `pdftotext -layout`
+(poppler-utils; `FCB_PDFTOTEXT=/path` picks the program). Pages are separated by a blank line, `---` and a blank line.
+Why not pure Blood: the PDFs that matter are tables laid out as separate text runs; `-layout` rebuilds rows and columns. How it runs: the PDF goes in and the text comes out
+through pipes, so nothing touches the disk; environment reduced to PATH/LANG/HOME; at most four at once (the next waits up to 60 s for its turn); limits of 120 s,
+64 MiB of text, 120 s of CPU and 2 GiB of memory (not on macOS). `FCB_PDF_TIMEOUT` and `FCB_PDF_MAX_TEXT` can only lower theirs. It is killed when fcb is.
+`crawl` follows PDF links unless `--no-pdf`, or when there is no `pdftotext`.
+poppler parses untrusted files: keep it updated.
+`sh tests/pdf_limits.sh ./fcb` checks the limits with stand-in programs.
+
+## TLS 1.2 and extra certificate authorities
+
+fcb tries TLS 1.3. If the server answers with `handshake_failure`, `protocol_version` or closes the connection on
+the hello (a reset does not count), the request is repeated on a new connection over TLS 1.2 (`tls12.blood`, `tls12_conn.blood`,
+`fetch12.blood`). Hosts that needed it are remembered for the run. Certificate errors never trigger it.
+
+- Suites: ECDHE-{RSA,ECDSA} with AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305; groups X25519, P-256, P-384.
+- Required: extended_master_secret and secure renegotiation (RFC 7627, RFC 5746). `--tls12-no-ems DOMAIN` (repeatable,
+  or `FCB_TLS12_NO_EMS=a.org,b.org`) accepts servers of that domain without extended_master_secret; the error names the host
+  when it is needed. fcb does no resumption, no renegotiation and no client certificates, which are what the attacks on the
+  plain master secret need.
+- Certificate chain, expiry, host name and the ServerKeyExchange signature are checked as for TLS 1.3
+  (`pkg/tls`). A `ServerHello.random` carrying the TLS 1.3 downgrade sentinel aborts, and the second
+  hello says it is a fallback (RFC 7507).
+- Pre-alpha, hand-written on top of Blood's primitives and **not audited**. `python3 tests/tls12_integration.py ./fcb`
+  runs against a local `openssl s_server`;
+  `python3 tests/tls12_hostile.py ./fcb` runs against a server written to misbehave.
+
+`--ca-file FILE` (repeatable) or `FCB_CA_FILE=a.pem:b.pem` adds certificate authorities to the trusted ones. Use
+it for servers that send an incomplete chain (a missing intermediate). The file may hold intermediates. Every certificate in it
+is trusted for every host, whatever happens to the one that signed it: keep the file short. A missing, empty
+or non-PEM file stops the run.
 
 ## Layout
 
@@ -92,4 +151,10 @@ On a pre-Haswell x86-64 CPU, build with `BLOOD_CPU=generic blood build`.
 | `crawl.blood` | robots.txt, sitemaps, `map`, the crawl worker pool |
 | `serve.blood` | `/v2/scrape` server |
 | `roots.blood` | Mozilla's CA certificates, generated by `tools/mkroots.py` |
-| `*_tests.blood` | 17 tests |
+| `tls12.blood`, `tls12_conn.blood`, `fetch12.blood` | TLS 1.2 client and the HTTP request over it |
+| `roots_extra.blood` | `--ca-file` |
+| `pdf.blood` | PDF to text through `pdftotext` |
+| `tests/*_hostile.py` | servers, sites, journals and callers that misbehave |
+| `tests/crawl_polite.py` | pace, connections, robots, filters, sitemaps and resume against a logging local site |
+| `tests/tls12_integration.py` | TLS 1.2 against `openssl s_server`, with a damaging proxy |
+| `*_tests.blood` | unit tests |

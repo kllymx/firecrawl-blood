@@ -1,0 +1,179 @@
+/// PDF to text. fcb does not parse PDFs itself: it runs poppler's `pdftotext -layout`.
+///
+/// Why not pure Blood: the PDFs that matter here are laid out as tables
+/// by Chrome, Word or InDesign: text runs placed one by one on the page, CID fonts with ToUnicode
+/// maps, object streams. Rebuilding rows and columns from those positions is what `pdftotext -layout`
+/// does well and a few hundred lines of Blood would do worse.
+///
+/// How it is run: the PDF goes in and the text comes out through pipes, so nothing is written to
+/// disk. A fixed `sh` line sets the limits and runs the program; the program and its
+/// arguments are positional parameters, never shell text. The environment is PATH, LANG and HOME.
+/// Limits: wall clock, size of the text, CPU time and memory; at most four run at once. The pipe the
+/// PDF came through stays open until the text is in: when fcb dies, however it dies, it closes, and
+/// the shell kills the program, once that has read its input.
+namespace fcb
+
+pub const PDF_TIMEOUT_S: u64 = 120
+pub const PDF_MAX_TEXT: u64 = 67108864
+priv const PDF_AT_ONCE: u64 = 4
+/// First parameter: the size of the PDF. CPU seconds; 2 GiB of address space, where the system can
+/// limit it (macOS cannot).
+priv const PDF_LAUNCH: str = "ulimit -c 0; ulimit -t 120; ulimit -v 2097152 2>/dev/null; n=$$1; shift; exec 3<&0; { head -c \"$$n\" <&3; { cat <&3; kill -9 -$$$$; } >/dev/null & } | \"$$@\" 3<&-"
+
+pub struct PdfError { pub detail: str }
+
+pub struct PdfText {
+    pub text: str
+    pub pages: u64
+}
+
+/// Whether a response is a PDF: by content type, or by the `%PDF-` magic it starts with.
+pub fn looks_pdf(ctype: str, body: [u8]) -> bool {
+    let l = std.text.lower(ctype)
+    if l.contains("application/pdf") || l.contains("application/x-pdf") { return true }
+    // Only at the very start, give or take blank space: pages that talk about PDFs mention the magic too.
+    let i: u64 = 0
+    if body.len > 3 && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf { i = 3 }
+    while i < body.len && i < 64 && (body[i] == 32 || (body[i] >= 9 && body[i] <= 13)) { i += 1 }
+    body.len - i >= 5 && body[i..(i + 5)] == b"%PDF-"
+}
+
+/// `p` from the root, for programs that are started in another directory.
+pub fn whole_path(p: str) -> str needs { std.sys.Fs } {
+    if p.len() == 0 || p.starts_with("/") { return p.clone() }
+    let here = std.sys.Fs.resolve(".") catch { _ => return p.clone() }
+    "$here/$p"
+}
+
+/// The pdftotext to use: FCB_PDFTOTEXT, else the first of the usual places.
+pub fn pdftotext_path() -> str needs { std.sys.Env, std.sys.Fs } fails { PdfError } {
+    let env = whole_path(std.sys.Env.var("FCB_PDFTOTEXT") ?? "")
+    if env.len() > 0 {
+        if std.sys.Fs.exists(env) ?? false { return env }
+        fail PdfError { detail: "FCB_PDFTOTEXT=$env does not exist" }
+    }
+    for p in ["/usr/bin/pdftotext", "/usr/local/bin/pdftotext", "/opt/homebrew/bin/pdftotext", "/snap/bin/pdftotext"] {
+        if std.sys.Fs.exists(p) ?? false { return p.clone() }
+    }
+    fail PdfError { detail: "pdftotext is not installed (poppler-utils); PDFs cannot be read" }
+}
+
+/// Converts `pdf` to text, pages in order, separated by a blank line, `---` and another blank line.
+pub fn pdf_to_text(exe: str, timeout_s: u64, max_text: u64, pdf: [u8]) -> PdfText needs { std.sys.Process, std.sys.Clock } fails { PdfError } {
+    if pdf.len == 0 { fail PdfError { detail: "the PDF is empty" } }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", PDF_LAUNCH.clone(), "fcb-pdf", std.text.show(pdf.len), exe.clone(), "-layout", "-enc", "UTF-8", "-q", "-", "-"]
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LANG=C.UTF-8", "HOME=/nonexistent"])
+    cmd.timeout_ns = timeout_s * 1_000_000_000
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+        e => fail PdfError { detail: "pdftotext could not run: ${std.text.show(e)}" }
+    }
+    let out = std.bytes.Bytes.new()
+    let result: Result<PdfText, PdfError> = pump_pdf(mut c, mut out, timeout_s, max_text, pdf)
+    c.abort()
+    result?
+}
+
+priv fn pump_pdf(mut c: std.sys.IoChild, mut out: std.bytes.Bytes, timeout_s: u64, max_text: u64, pdf: [u8]) -> Result<PdfText, PdfError> needs { std.sys.Process, std.sys.Clock } {
+    try {
+        let deadline = std.sys.Clock.now() + timeout_s * 1_000_000_000
+        let sent: u64 = 0
+        loop {
+            while sent < pdf.len {
+                let n = c.write_some(pdf[sent..pdf.len]) catch {
+                    e => {
+                        // It stopped reading: what it has to say comes from its output and exit code.
+                        if !(e.kind is std.sys.IoKind.WouldBlock) { sent = pdf.len }
+                        break
+                    }
+                }
+                sent += n
+            }
+            let now = std.sys.Clock.now()
+            if now >= deadline { fail PdfError { detail: "pdftotext took more than ${timeout_s}s and was stopped" } }
+            let wait = if sent < pdf.len { 1_000_000 } else { std.num.min(deadline - now, 1_000_000_000) }
+            let got = c.read_stdout_within(mut out, wait) catch {
+                e => {
+                    if e.kind is std.sys.IoKind.TimedOut { continue }
+                    fail PdfError { detail: "pdftotext could not be read: ${std.text.show(e)}" }
+                }
+            }
+            if out.len() > max_text { fail PdfError { detail: "the PDF's text is larger than $max_text bytes; stopped" } }
+            if got == 0 { break }
+        }
+        let exit = c.wait_within(2_000_000_000) catch { _ => .None }
+        match exit {
+            .Some(std.sys.Exit.Code { code }) => {
+                if code == 126 || code == 127 { fail PdfError { detail: "pdftotext could not run" } }
+                if code > 128 { fail PdfError { detail: "pdftotext was stopped (exit $code): it crashed, or used too much CPU time" } }
+                if code != 0 { fail PdfError { detail: "pdftotext failed (exit $code): not a readable PDF, or encrypted" } }
+            },
+            _ => fail PdfError { detail: "pdftotext was killed" },
+        }
+        let raw = std.text.from_utf8_lossy(out.view_of())
+        let pages: u64 = 0
+        let text = ""
+        for page in raw.split("\u{c}") {
+            let t = page.trim_end()
+            if page.trim().len() == 0 { continue }
+            if pages > 0 { text.push("\n\n---\n\n") }
+            text.push(t)
+            pages += 1
+        }
+        // An empty page is not an answer: scans have pictures of text, and need OCR.
+        if text.trim().len() == 0 { fail PdfError { detail: "the PDF has no text in it: scanned pages, perhaps" } }
+        Result.Ok(PdfText { text, pages })
+    } catch {
+        e => Result.Err(e)
+    }
+}
+
+/// A title for a PDF with no other: its file name, decoded, without the extension.
+pub fn pdf_title(url: str) -> str {
+    let p = std.url.parse(url) catch { _ => return "" }
+    let path = p.path.clone()
+    let slash = path.rfind("/") ?? 0
+    let name = path[(slash + 1)..].clone()
+    let dec = ""
+    std.url.decode_component(name, mut dec) catch { _ => dec = name.clone() }
+    let dot = dec.rfind(".") ?? dec.len()
+    let base = dec[..dot].clone()
+    let stem = base.replace("_", " ").replace("-", " ")
+    stem.trim().clone()
+}
+
+/// PDF conversion as a service, so the commands that scrape only say they need `Pdf`.
+pub shareable service Pdf {
+    fn to_text(pdf: [u8]) -> PdfText fails { PdfError };
+}
+
+/// What `main` found out about pdftotext: where it is, or why there is
+/// none (`problem`), which is reported when a PDF turns up.
+pub struct PdfSetup { pub exe: str, pub problem: str, pub timeout_s: u64, pub max_text: u64 }
+
+pub fn pdf_setup() -> PdfSetup needs { std.sys.Env, std.sys.Fs } {
+    // FCB_PDF_TIMEOUT (seconds) and FCB_PDF_MAX_TEXT (bytes) can only tighten the limits.
+    let t = std.num.min(PDF_TIMEOUT_S, std.num.parse_u64(std.sys.Env.var("FCB_PDF_TIMEOUT") ?? "") ?? PDF_TIMEOUT_S)
+    let m = std.num.min(PDF_MAX_TEXT, std.num.parse_u64(std.sys.Env.var("FCB_PDF_MAX_TEXT") ?? "") ?? PDF_MAX_TEXT)
+    let exe = pdftotext_path() catch { PdfError { detail } => return PdfSetup { exe: "", problem: detail, timeout_s: t, max_text: m } }
+    PdfSetup { exe, problem: "", timeout_s: t, max_text: m }
+}
+
+/// The poppler-backed `Pdf`.
+pub layer Poppler(exe: str, problem: str, timeout_s: u64, max_text: u64): Pdf needs { std.sys.Process, std.sys.Clock } {
+    let slots: std.sync.Semaphore = std.sync.Semaphore.new(PDF_AT_ONCE)
+
+    fn to_text(pdf: [u8]) -> PdfText fails { PdfError } {
+        if exe.len() == 0 { fail PdfError { detail: problem.clone() } }
+        if !slots.acquire_timeout(1, std.time.Duration { ns: 60_000_000_000 }) { fail PdfError { detail: "too many PDFs are being read; try again" } }
+        let r: Result<PdfText, PdfError> = try pdf_to_text(exe, timeout_s, max_text, pdf)
+        slots.release(1)
+        r?
+    }
+}
+
+/// A `Pdf` that always refuses, for tests and for runs where PDFs are not wanted.
+pub layer PdfOff(problem: str): Pdf {
+    fn to_text(pdf: [u8]) -> PdfText fails { PdfError } { fail PdfError { detail: problem.clone() } }
+}
