@@ -24,7 +24,7 @@ pub fn request(url: str, timeout_ms: u64) -> http.ClientRequest {
             .with_header("Accept-Language", "en-US,en;q=0.9")?
             .with_header("Accept-Encoding", "gzip")?
     } catch {
-        _ => http.ClientRequest.get(target),
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(target),
     }
 }
 
@@ -37,7 +37,7 @@ pub fn fetch(url: str, timeout_ms: u64) -> http.ClientResponse needs { Web } fai
 pub fn body_text(r: http.ClientResponse) -> str {
     let enc = std.text.lower(r.header("Content-Encoding") ?? "")
     if enc.contains("gzip") {
-        let raw = std.compress.gzip.decompress(r.bytes(), MAX_BODY * 2) catch { _ => return std.text.from_utf8_lossy(r.bytes()) }
+        let raw = std.compress.gzip.decompress(r.bytes(), MAX_BODY * 2) catch { std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => return std.text.from_utf8_lossy(r.bytes()) }
         return std.text.from_utf8_lossy(raw.view_of())
     }
     std.text.from_utf8_lossy(r.bytes())
