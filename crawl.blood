@@ -1,16 +1,19 @@
 /// `map` and `crawl`: sitemaps, robots.txt, scope rules and the crawl frontier.
 namespace fcb
 
-/// Host without a leading "www.".
+/// Host without a leading "www." or a final dot.
 pub fn host_key(u: str) -> str {
     let p = std.url.parse(u) catch { std.Malformed { .. } => return "" }
     let h = std.text.lower(p.host)
+    if h.ends_with(".") { h = h[..(h.len() - 1)].clone() }
     if h.starts_with("www.") { h[4..].clone() } else { h }
 }
 
 /// The registrable domain, approximated without a public-suffix list: the last two labels, or
 /// three under a two-letter country code with a generic second level (co.uk, com.au).
 pub fn site_domain(host: str) -> str {
+    // An address has no domain: 10.0.0.1 and 8.0.0.1 are not neighbours.
+    if !(http.parse_ip(host) is .None) { return host.clone() }
     let labels = host.split(".")
     let n = labels.len()
     if n <= 2 { return host.clone() }
@@ -60,6 +63,68 @@ pub struct Robots {
     pub allow: Vec<str> = []
     pub disallow: Vec<str> = []
     pub sitemaps: Vec<str> = []
+    /// Crawl-delay, in ms (0 when absent).
+    pub delay_ms: u64 = 0
+}
+
+/// The most of a robots.txt that is read (RFC 9309 asks for at least 500 KiB).
+priv const ROBOTS_MAX: u64 = 524288
+/// The longest pause a robots.txt gets.
+priv const DELAY_MAX_MS: u64 = 30_000
+
+priv fn unreserved(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+/// Characters that a URL never carries as they are: links arrive with them encoded.
+priv fn url_coded(b: u8) -> bool {
+    b == '"' || b == '<' || b == '>' || b == '^' || b == '`' || b == '{' || b == '|' || b == '}' || b == 39
+}
+
+priv fn hex_val(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10 }
+    99
+}
+
+/// One spelling for a path or a rule (RFC 9309 §2.2.2): `%7E` becomes `~`, `é` and `%c3%a9` become
+/// `%C3%A9`. `*` stays as it is in a rule, where it is a wildcard; elsewhere it is a character.
+pub fn robots_form(s: str, rule: bool) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let v = b.to_u64()
+        let coded = false
+        if b == '%' && i + 2 < s.len() {
+            let h = hex_val(s.byte(i + 1))
+            let l = hex_val(s.byte(i + 2))
+            if h < 16 && l < 16 { v = h * 16 + l; coded = true }
+        }
+        i += if coded { 3 } else { 1 }
+        if (coded && !unreserved(v.to_u8())) || v <= 32 || v >= 128 || (v < 128 && url_coded(v.to_u8())) || v == 36 || (!rule && v == 42) {
+            out.push("%")
+            out.push_byte(digits.byte(v / 16))
+            out.push_byte(digits.byte(v % 16))
+        } else { out.push_byte(v.to_u8()) }
+    }
+    out
+}
+
+/// A rule in that spelling. Only a `$` at its very end is an anchor.
+priv fn rule_form(r: str) -> str {
+    if !r.ends_with("$") { return robots_form(r, true) }
+    "${robots_form(r[..(r.len() - 1)].clone(), true)}$$"
+}
+
+/// A Crawl-delay in ms; decimals are common.
+priv fn delay_of(v: str) -> u64 {
+    let secs = std.num.parse_f64(v) ?? 0.0
+    if !(secs > 0.0) { return 0 }
+    if secs >= 30.0 { return DELAY_MAX_MS }
+    (secs * 1000.0).to_u64()
 }
 
 priv fn strip_comment(line: str) -> str {
@@ -73,7 +138,18 @@ pub fn parse_robots(text: str) -> Robots {
     let have_ours = false
     let agents: Vec<str> = []
     let in_rules = false
-    for raw in text.split("\n") {
+    // Who a Crawl-delay is for. Not in the RFC: here a delay ends the list above it, as a rule does.
+    let slow: Vec<str> = []
+    let slow_done = false
+    let our_delay = false
+    let body = if text.starts_with("\u{feff}") { text[3..].clone() } else { text.clone() }
+    body = body.replace("\r", "\n")
+    if body.len() > ROBOTS_MAX {
+        // Whole lines only: half a rule can forbid far more than the rule did.
+        body = body[..body.floor_char_boundary(ROBOTS_MAX)].clone()
+        body = body[..(body.rfind("\n") ?? 0)].clone()
+    }
+    for raw in body.split("\n") {
         let line = strip_comment(raw)
         let colon = line.find(":") ?? line.len()
         if colon >= line.len() { continue }
@@ -81,18 +157,28 @@ pub fn parse_robots(text: str) -> Robots {
         let val = line[(colon + 1)..].trim().clone()
         if key == "sitemap" { star.sitemaps.push(val); continue }
         if key == "user-agent" {
+            if in_rules || slow_done { slow = []; slow_done = false }
             if in_rules { agents = []; in_rules = false }
             agents.push(std.text.lower(val))
+            slow.push(std.text.lower(val))
             continue
         }
-        if key != "allow" && key != "disallow" { continue }
-        in_rules = true
+        if key != "allow" && key != "disallow" && key != "crawl-delay" { continue }
+        // Only rules end a list of agents (RFC 9309 §2.2.1): what stands between is about all of them.
+        if key == "crawl-delay" { slow_done = true } else { in_rules = true }
         let mine = false
         let any = false
-        for a in agents {
+        for a in if key == "crawl-delay" { slow } else { agents } {
             if a.contains("firecrawl") { mine = true }
             if a == "*" { any = true }
         }
+        if key == "crawl-delay" {
+            let ms = delay_of(val)
+            if mine { ours.delay_ms = ms; our_delay = true }
+            if any { star.delay_ms = ms }
+            continue
+        }
+        val = rule_form(val)
         if mine {
             have_ours = true
             if key == "allow" { ours.allow.push(val.clone()) } else if val.len() > 0 { ours.disallow.push(val.clone()) }
@@ -102,32 +188,42 @@ pub fn parse_robots(text: str) -> Robots {
         }
     }
     if have_ours { ours.sitemaps = star.sitemaps; return ours }
+    // A group of ours with a pause and no rules asks for that pause; it does not lift the rules for all.
+    if our_delay { star.delay_ms = ours.delay_ms }
     star
 }
 
-/// Whether `path` matches a robots pattern (prefix, with * wildcards and a trailing $).
+/// Whether `path` matches a robots pattern (prefix, with * wildcards and a trailing $). Walks both
+/// once per star and copies nothing: a robots.txt may hold thousands of rules for every link.
 priv fn robots_match(pattern: str, path: str) -> bool {
     let anchored = pattern.ends_with("$")
-    let pat = if anchored { pattern[..(pattern.len() - 1)].clone() } else { pattern.clone() }
-    let parts = pat.split("*")
-    let at: u64 = 0
-    let first = true
-    for part in parts {
-        if first {
-            if !path.starts_with(part) { return false }
-            at = part.len()
-            first = false
-        } else {
-            let found = path.find_from(part, at) ?? path.len() + 1
-            if found > path.len() { return false }
-            at = found + part.len()
-        }
+    let m = if anchored { pattern.len() - 1 } else { pattern.len() }
+    let n = path.len()
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: u64 = m
+    let mark: u64 = 0
+    loop {
+        if p == m && (!anchored || t == n) { return true }
+        if p < m && pattern.byte(p) == '*' {
+            star = p
+            mark = t
+            p += 1
+        } else if p < m && t < n && pattern.byte(p) == path.byte(t) {
+            p += 1
+            t += 1
+        } else if star < m && mark < n {
+            mark += 1
+            t = mark
+            p = star + 1
+        } else { return false }
     }
-    !anchored || at == path.len()
 }
 
-/// The longest matching rule wins; Allow wins a tie.
-pub fn robots_allowed(r: Robots, path: str) -> bool {
+/// The longest matching rule wins; Allow wins a tie. `target` is the path with its query.
+pub fn robots_allowed(r: Robots, target: str) -> bool {
+    if r.disallow.len() == 0 { return true }
+    let path = robots_form(target, false)
     let best_allow: u64 = 0
     let best_deny: u64 = 0
     let denied = false
@@ -140,57 +236,186 @@ pub fn robots_allowed(r: Robots, path: str) -> bool {
     !denied || best_allow >= best_deny
 }
 
+/// URL filters. `*` matches any run of characters, `/` and `?` included; everything else is
+/// literal, the whole text must match, and case does not matter. A pattern is matched against
+/// the path with its query (`/guide/*`, `*.pdf`, `*?lang=en`), or against the whole URL when it
+/// starts with `http`.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p = std.text.lower(pattern)
+    let t = std.text.lower(text)
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_p: u64 = 0
+    let star_t: u64 = 0
+    let has_star = false
+    while ti < t.len() {
+        if pi < p.len() && p.byte(pi) == '*' {
+            has_star = true
+            star_p = pi
+            star_t = ti
+            pi += 1
+        } else if pi < p.len() && p.byte(pi) == t.byte(ti) {
+            pi += 1
+            ti += 1
+        } else if has_star {
+            pi = star_p + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p.byte(pi) == '*' { pi += 1 }
+    pi == p.len()
+}
+
+/// The path of `u` with its query.
+pub fn filter_target(u: str) -> str {
+    let p = std.url.parse(u) catch { std.Malformed { .. } => return u.clone() }
+    if p.query is .Some(q) { return "${p.path}?$q" }
+    p.path.clone()
+}
+
+/// Whether a URL gets through the include and exclude lists: an exclude match always rejects, and
+/// when there are includes one of them must match.
+pub fn url_passes(u: str, include: Vec<str>, exclude: Vec<str>) -> bool {
+    if include.len() == 0 && exclude.len() == 0 { return true }
+    for pat in exclude { if pattern_fits(pat, u) { return false } }
+    if include.len() == 0 { return true }
+    for pat in include { if pattern_fits(pat, u) { return true } }
+    false
+}
+
+/// Whether a pattern covers `u`, on its path and query or, when it starts with `http`, on all of it.
+priv fn pattern_fits(pat: str, u: str) -> bool {
+    // Both in one spelling: links have their accents and spaces encoded, patterns may not.
+    let p = robots_form(pat, true)
+    let t = robots_form(if pat.starts_with("http") { u.clone() } else { filter_target(u) }, true)
+    if glob_match(p, t) { return true }
+    // Links are kept without their final slash: `/guide/*` and `/guide/` are for `/guide` too.
+    let q = t.find("?") ?? t.len()
+    !t[..q].ends_with("/") && glob_match(p, "${t[..q]}/${t[q..]}")
+}
+
 pub fn load_robots(origin: str) -> Robots needs { Web } {
     let r = fetch("$origin/robots.txt", 10_000) catch { _ => return Robots {} }
     if !r.is_ok() { return Robots {} }
     parse_robots(body_text(r))
 }
 
-/// URLs from the site's sitemaps, following sitemap indexes, up to `cap`.
-pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64) -> Vec<str> needs { Web } {
+/// A sitemap's text; `.xml.gz` files come as raw gzip.
+priv fn sitemap_text(r: http.ClientResponse) -> str {
+    let b = r.bytes()
+    if b.len > 2 && b[0] == 0x1f && b[1] == 0x8b {
+        let raw = std.compress.gzip.decompress(b, MAX_BODY * 2) catch { _ => return "" }
+        return std.text.from_utf8_lossy(raw.view_of())
+    }
+    body_text(r)
+}
+
+/// A sitemap, as long as it and its redirects stay on the site: a stranger's robots.txt does not
+/// choose what else this machine asks for.
+priv fn fetch_sitemap(url: str, domain: str, delay_ms: u64) -> Option<http.ClientResponse> needs { Web, std.sys.Clock } {
+    let at = url.clone()
+    for _ in 0..(HOPS_MAX + 1) {
+        let u = std.url.parse(at) catch { std.Malformed { .. } => return .None }
+        if !(u.scheme == "http" || u.scheme == "https") || site_domain(host_key(at)) != domain { return .None }
+        pause_ns(delay_ms * 1_000_000)
+        let r = Web.send(request(at, 15_000), false) catch { _ => return .None }
+        if r.is_ok() { return .Some(r) }
+        if r.status < 300 || r.status >= 400 { return .None }
+        at = (std.url.resolve(at, r.header("Location") ?? "") catch { std.Malformed { .. } => return .None }).href()
+    }
+    .None
+}
+
+/// How many addresses are taken from sitemaps in all, whatever they are for.
+priv const SITEMAP_MAX: u64 = 50_000
+
+/// URLs from the site's sitemaps, following sitemap indexes, up to `cap` of those that `wanted`
+/// accepts, leaving `delay_ms` before each request. The others that come before are there too.
+@inline
+pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64, delay_ms: u64, wanted: |str| -> bool) -> Vec<str> needs { Web, std.sys.Clock } {
+    let domain = site_domain(host_key(origin))
     let queue: Vec<str> = extra.clone()
     queue.push("$origin/sitemap.xml")
     let seen_files: Set<str> = []
     let out: Vec<str> = []
+    let hits: u64 = 0
     let qi: u64 = 0
-    while qi < queue.len() && seen_files.len() < 50 && out.len() < cap {
+    while qi < queue.len() && seen_files.len() < 50 && hits < cap && out.len() < SITEMAP_MAX {
         let sm = queue[qi].clone()
         qi += 1
         if !seen_files.insert(sm.clone()) { continue }
-        let r = fetch(sm, 15_000) catch { _ => continue }
-        if !r.is_ok() { continue }
-        let xml = body_text(r)
+        let .Some(r) = fetch_sitemap(sm, domain, delay_ms) else { continue }
+        let xml = sitemap_text(r)
         let is_index = xml.contains("<sitemapindex")
         for u in move locs(xml) {
-            if is_index { queue.push(u) } else if out.len() < cap { out.push(u) }
+            if is_index { if queue.len() < 1000 { queue.push(u) } } else if hits < cap && out.len() < SITEMAP_MAX {
+                if wanted(u) { hits += 1 }
+                out.push(u)
+            }
         }
     }
     out
 }
 
-/// URLs from the site's sitemaps plus the links on the start page, subdomains included.
-pub fn map_site(start: str, limit: u64, search: str) -> Vec<str> needs { Web } {
+/// What `map` leaves out.
+pub struct MapOpts {
+    pub ignore_robots: bool = false
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = []
+    pub no_sitemap: bool = false
+}
+
+/// The start page of `map`, wherever it redirects, as long as robots.txt lets it be fetched there.
+/// Status 0 when there is none.
+priv fn fetch_allowed(start: str, robots: Robots, origin: str) -> http.ClientResponse needs { Web } {
+    let none = http.ClientResponse { status: 0 }
+    let at = start.clone()
+    for _ in 0..(HOPS_MAX + 1) {
+        let u = std.url.parse(at) catch { std.Malformed { .. } => return none }
+        if u.origin() == origin && !robots_allowed(robots, filter_target(at)) { return none }
+        let r = Web.send(request(at, 30_000), false) catch { _ => return none }
+        if r.status < 300 || r.status >= 400 { return r }
+        let to = r.header("Location") ?? return none
+        at = (std.url.resolve(at, to) catch { std.Malformed { .. } => return none }).href()
+    }
+    none
+}
+
+/// Whether `map` lists `key`, a canonical URL.
+priv fn map_wants(key: str, domain: str, needle: str, robots: Robots, mo: MapOpts) -> bool {
+    if !(key.starts_with("http://") || key.starts_with("https://")) { return false }
+    if site_domain(host_key(key)) != domain { return false }
+    if needle.len() > 0 && !std.text.lower(key).contains(needle) { return false }
+    if !mo.ignore_robots && !robots_allowed(robots, filter_target(key)) { return false }
+    url_passes(key, mo.include, mo.exclude)
+}
+
+/// URLs from the site's sitemaps plus the links on the start page, subdomains included. robots.txt
+/// and the include/exclude lists apply unless told otherwise.
+pub fn map_site(start: str, limit: u64, search: str, mo: MapOpts) -> Vec<str> needs { Web, std.sys.Clock } {
     let seed = std.url.parse(start) catch { std.Malformed { .. } => return [] }
     let origin = seed.origin()
     let domain = site_domain(host_key(start))
     let robots = load_robots(origin)
-    let candidates = sitemap_urls(origin, robots.sitemaps, limit * 2)
-    let r = fetch(start, 30_000) catch { _ => http.ClientResponse { status: 0 } }
+    let needle = std.text.lower(search)
+    let candidates = if mo.no_sitemap { Vec.new<str>() } else {
+        sitemap_urls(origin, robots.sitemaps, limit * 2, 0, |u: str| -> bool { map_wants(canonical(u), domain, needle, robots, mo) })
+    }
+    let r = fetch_allowed(start, if mo.ignore_robots { Robots {} } else { robots }, origin)
     if r.is_ok() {
         let final_url = if r.url.len() > 0 { r.url.clone() } else { start.clone() }
         candidates.push(final_url.clone())
         let page = to_markdown(body_text(r), final_url, false)
         for l in page.links { candidates.push(l.clone()) }
     }
-    let needle = std.text.lower(search)
     let seen: Set<str> = []
     let out: Vec<str> = []
     for c in candidates {
-        if !(c.starts_with("http://") || c.starts_with("https://")) { continue }
-        if site_domain(host_key(c)) != domain { continue }
         let key = canonical(c)
-        if key.len() == 0 { continue }
-        if needle.len() > 0 && !std.text.lower(key).contains(needle) { continue }
+        if !map_wants(key, domain, needle, robots, mo) { continue }
         if seen.insert(key.clone()) {
             out.push(key)
             if out.len() >= limit { break }
@@ -199,7 +424,7 @@ pub fn map_site(start: str, limit: u64, search: str) -> Vec<str> needs { Web } {
     out
 }
 
-priv fn skipped_extension(path: str) -> bool {
+priv fn skipped_extension(path: str, pdf: bool) -> bool {
     let p = std.text.lower(path)
     let slash = p.rfind("/") ?? 0
     let dot = p.rfind(".") ?? 0
@@ -211,7 +436,7 @@ priv fn skipped_extension(path: str) -> bool {
         || ext == "m4a" || ext == "mov" || ext == "avi" || ext == "webm" || ext == "wav" || ext == "ogg" || ext == "zip"
         || ext == "gz" || ext == "tar" || ext == "tgz" || ext == "bz2" || ext == "7z" || ext == "rar" || ext == "dmg"
         || ext == "exe" || ext == "msi" || ext == "pkg" || ext == "deb" || ext == "rpm" || ext == "apk" || ext == "iso"
-        || ext == "bin" || ext == "pdf" || ext == "doc" || ext == "docx" || ext == "xls" || ext == "xlsx" || ext == "ppt"
+        || ext == "bin" || (ext == "pdf" && !pdf) || ext == "doc" || ext == "docx" || ext == "xls" || ext == "xlsx" || ext == "ppt"
         || ext == "pptx" || ext == "csv" || ext == "epub"
 }
 
@@ -231,8 +456,25 @@ pub struct CrawlOpts {
     pub concurrency: u64 = 8
     pub ignore_robots: bool = false
     pub main_only: bool = true
+    /// Turn PDFs found on the way into text pages (needs pdftotext).
+    pub pdf: bool = true
     /// Fill `CrawlPage.json` (the API document) instead of `CrawlPage.markdown`.
     pub want_json: bool = false
+    /// Politeness: the pause between the starts of two requests to the site, and the most
+    /// connections open to it at once (the number of workers is capped to it).
+    pub delay_ms: u64 = 0
+    pub per_domain: u64 = 64
+    /// URL filters (see `glob_match`): excludes always win, includes must match when present.
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = []
+    /// Do not read sitemaps.
+    pub no_sitemap: bool = false
+    /// Write each page into this directory as soon as it is done, with a journal beside it
+    /// that `resume` can continue after an interruption. Empty keeps the pages in memory.
+    pub out: str = ""
+    pub resume: bool = false
+    /// Load each page in a browser (see browser.blood).
+    pub js: JsOpts = JsOpts {}
 }
 
 pub struct CrawlPage {
@@ -240,6 +482,8 @@ pub struct CrawlPage {
     pub title: str = ""
     pub markdown: str = ""
     pub json: str = ""
+    /// With `CrawlOpts.out`: the file the page was written to.
+    pub file: str = ""
     order: u64 = 0
 }
 
@@ -247,13 +491,19 @@ pub struct CrawlOutcome {
     pub pages: Vec<CrawlPage> = []
     pub errors: Vec<str> = []
     pub robots_blocked: Vec<str> = []
+    /// Pages that were already done in the journal when this run started.
+    pub resumed: u64 = 0
+    /// Set when the crawl could not start (a bad journal, an unwritable directory).
+    pub fatal: str = ""
+    /// The crawl stopped because a page could not be written.
+    pub halted: bool = false
 }
 
-priv fn in_scope(u: str, seed_host: str, seed_path: str, prefix: str, entire: bool) -> bool {
+priv fn in_scope(u: str, seed_host: str, seed_path: str, prefix: str, entire: bool, pdf: bool) -> bool {
     if !(u.starts_with("http://") || u.starts_with("https://")) { return false }
     if host_key(u) != seed_host { return false }
     let path = url_path(u)
-    if skipped_extension(path) { return false }
+    if skipped_extension(path, pdf) { return false }
     if entire { return true }
     path == seed_path || path.starts_with(prefix) || "$path/" == prefix
 }
@@ -262,7 +512,13 @@ priv fn in_scope(u: str, seed_host: str, seed_path: str, prefix: str, entire: bo
 priv struct Job {
     url: str = ""
     depth: u64 = 0
+    /// Redirects in a row that led here.
+    hops: u64 = 0
+    /// It comes from a sitemap.
+    seed: bool = false
 }
+
+priv const HOPS_MAX: u64 = 10
 
 /// What the workers share. `raw` holds links as written, so a navigation link repeated on every
 /// page is parsed once; `visited` holds them in canonical form.
@@ -275,6 +531,16 @@ priv struct Frontier {
     pages: Vec<CrawlPage> = []
     errors: Vec<str> = []
     blocked: Vec<str> = []
+    /// Pages done in an earlier run of a resumed crawl; they count against the limit.
+    base: u64 = 0
+    /// Pages written so far, earlier runs included: the number in the next file name.
+    written: u64 = 0
+    /// Names given to pages in an earlier run that did not finish writing them.
+    names: Map<str, str>
+    /// A page or the journal could not be written: there is no point in fetching more.
+    halted: bool = false
+    /// When the next request may start (monotonic ns).
+    next_ns: u64 = 0
 }
 
 /// What does not change during a crawl.
@@ -284,6 +550,8 @@ priv struct Site {
     prefix: str
     robots: Robots
     o: CrawlOpts
+    delay_ns: u64
+    journal: str
 }
 
 /// What fetching one job produced.
@@ -292,19 +560,52 @@ priv struct Visit {
     links: Vec<str> = []
     redirect: str = ""
     error: str = ""
+    retry_s: u64 = 0
 }
 
-priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web } {
+priv fn pause_ns(ns: u64) needs { std.sys.Clock } {
+    if ns > 0 { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }) }
+}
+
+/// The wait a 429 or 503 asks for, in seconds, when it is short enough to be worth it.
+priv fn retry_after(r: http.ClientResponse) -> u64 {
+    if r.status != 429 && r.status != 503 { return 0 }
+    let wait = std.num.parse_u64((r.header("Retry-After") ?? "").trim()) ?? 0
+    if wait <= 60 { wait } else { 0 }
+}
+
+/// Fetches and converts one job. With `again`, a site that asks to be left alone for a moment is
+/// answered with `retry_s`.
+priv fn visit(job: Job, o: CrawlOpts, again: bool) -> Visit needs { Web, Pdf, Browser } {
     let u = job.url.clone()
-    let r = Web.send(request(u, 30_000), false) catch { e => return Visit { error: "$u: ${std.text.show(e)}" } }
+    let g = get_page(u, 30_000, o.js.clone(), false)
+    if g.error.len() > 0 { return Visit { error: "$u: ${g.error}" } }
+    let r = g.response.clone()
+    if again && retry_after(r) > 0 { return Visit { retry_s: retry_after(r) } }
     let status = r.status.to_u64()
     if status >= 300 && status < 400 {
         let next = std.url.resolve(u, r.header("Location") ?? "") catch { std.Malformed { .. } => return Visit { error: "$u: bad redirect" } }
         return Visit { redirect: next.href() }
     }
     if status >= 400 { return Visit { error: "$u: HTTP $status" } }
+    if plain_body(r, MAX_BODY * 2) is .Some(b) { r = with_plain_body(r, b) } else { return Visit { error: "$u: the compressed body is damaged or too large" } }
     let ctype = r.header("Content-Type") ?? ""
     let lc = std.text.lower(ctype)
+    if o.pdf && looks_pdf(ctype, r.bytes()) {
+        let t = try { Pdf.to_text(r.bytes())? } catch { PdfError { detail } => return Visit { error: "$u: $detail" } }
+        let title = pdf_title(u)
+        let out = CrawlPage { url: u.clone(), title: title.clone() }
+        if o.want_json {
+            let d = Doc {
+                markdown: t.text.clone(),
+                metadata: Meta { title, description: "", sourceURL: u.clone(), url: u.clone(), statusCode: status, contentType: ctype },
+            }
+            out.json = std.json.encode(d)
+        } else {
+            out.markdown = t.text.clone()
+        }
+        return Visit { page: .Some(out) }
+    }
     if !(lc.len() == 0 || lc.contains("html") || lc.contains("text/")) { return Visit { error: "$u: $ctype skipped" } }
     let page = page_of(body_text(r), lc, u, o.main_only, job.depth < o.max_depth)
     let out = CrawlPage { url: u.clone(), title: page.title.clone() }
@@ -320,15 +621,18 @@ priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web } {
     Visit { page: .Some(out), links: page.links }
 }
 
-/// Links worth queueing, in canonical form, and those robots.txt forbids.
+/// Links worth queueing, in canonical form, and those robots.txt forbids. The include and
+/// exclude lists apply to what is queued, not to the start page.
 priv fn sift(links: Vec<str>, s: Site) -> (Vec<str>, Vec<str>) {
     let keep: Vec<str> = []
     let blocked: Vec<str> = []
     for l in links {
-        if !in_scope(l, s.host, s.path, s.prefix, s.o.entire_domain) { continue }
+        if !in_scope(l, s.host, s.path, s.prefix, s.o.entire_domain, s.o.pdf) { continue }
         let k = canonical(l)
         if k.len() == 0 { continue }
-        if robots_allowed(s.robots, url_path(l)) { keep.push(k) } else { blocked.push(k) }
+        if !url_passes(k, s.o.include, s.o.exclude) { continue }
+        // The link as written, and as it will be asked for, without its final slash.
+        if robots_allowed(s.robots, filter_target(l)) && robots_allowed(s.robots, filter_target(k)) { keep.push(k) } else { blocked.push(k) }
     }
     (keep, blocked)
 }
@@ -336,7 +640,7 @@ priv fn sift(links: Vec<str>, s: Site) -> (Vec<str>, Vec<str>) {
 /// Hands jobs to idle workers while the limit has room, and closes the channel once nothing is
 /// queued or running. A page that failed gives its place back.
 priv fn dispatch(mut f: Frontier, ch: std.sync.Channel<u64>, limit: u64) {
-    while f.sent < f.jobs.len() && f.pages.len() + f.active < limit {
+    while !f.halted && f.sent < f.jobs.len() && f.base + f.pages.len() + f.active < limit {
         let _ = ch.try_send(f.sent)
         f.sent += 1
         f.active += 1
@@ -344,11 +648,186 @@ priv fn dispatch(mut f: Frontier, ch: std.sync.Channel<u64>, limit: u64) {
     if f.active == 0 { ch.close() }
 }
 
-priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web } {
+// ---------------------------------------------------------------- the journal
+
+priv const JOURNAL: str = ".fcb-crawl.jsonl"
+
+priv fn js(v: str) -> str { std.json.encode(v) }
+
+priv fn js_list(vs: Vec<str>) -> str {
+    let out = "["
+    for i in 0..vs.len() {
+        if i > 0 { out.push(",") }
+        out.push(js(vs[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// Appends one line; false when it did not get there whole.
+priv fn journal_add(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) catch { _ => return false }
+    let ok = true
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n")) catch { _ => ok = false }
+    std.sys.Fs.close(move fd) ?? ()
+    ok
+}
+
+/// Notes a line in the journal, when there is one. A crawl that cannot keep its journal stops:
+/// what it did from there on could not be resumed.
+priv fn jot(mut f: Frontier, s: Site, line: str) needs { std.sys.Fs } {
+    if s.journal.len() == 0 || f.halted { return }
+    if !journal_add(s.journal, line) {
+        f.halted = true
+        f.errors.push("cannot write ${s.journal}")
+    }
+}
+
+/// The options of a crawl whose pages may be private only where `start` is.
+priv fn named_opts(o: CrawlOpts, start: str) -> CrawlOpts {
+    let mine = o.clone()
+    mine.js.named = start.clone()
+    mine
+}
+
+/// The same crawl is the same start page and the same rules about what to follow.
+priv fn fingerprint(start: str, o: CrawlOpts) -> str {
+    "${canonical(wire_url(start))}|${o.max_depth}|${o.entire_domain}|${o.pdf}|${o.main_only}|${js_list(o.include)}|${js_list(o.exclude)}${if o.js.on { "|js" } else { "" }}"
+}
+
+/// The text of a crawled page as a file: front matter, then the markdown.
+pub fn page_file_text(p: CrawlPage) -> str {
+    "---\nurl: ${std.json.encode(one_line(p.url))}\ntitle: ${std.json.encode(one_line(p.title))}\n---\n\n${p.markdown}\n"
+}
+
+/// The number a page file starts with.
+priv fn file_number(name: str) -> u64 {
+    let dash = name.find("-") ?? 0
+    std.num.min(std.num.parse_u64(name[..dash]) ?? 0, 1_000_000_000)
+}
+
+/// What a journal says: everything discovered, what is done, and what the finished pages were.
+priv struct Replay {
+    jobs: Vec<Job> = []
+    visited: Set<str>
+    done: Set<str>
+    /// Addresses that a page linked or redirected to, whether or not a sitemap had them first.
+    linked: Set<str>
+    pages: Vec<CrawlPage> = []
+    errors: Vec<str> = []
+    blocked: Vec<str> = []
+    names: Map<str, str>
+    written: u64 = 0
+    seeded: bool = false
+    fatal: str = ""
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    let x = v.get(key) catch { _ => return "" }
+    x.as_str() ?? ""
+}
+
+priv fn jlist(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let x = v.get(key) catch { _ => return out }
+    for i in 0..x.len() {
+        let e = x.at(i) catch { _ => continue }
+        out.push(e.as_str() ?? "")
+    }
+    out
+}
+
+priv fn replay_journal(text: str, start: str, fp: str) -> Replay {
+    let r = Replay { visited: [], done: [], linked: [], names: Map.new() }
+    let first = true
+    for line in text.split("\n") {
+        if line.trim().len() == 0 { continue }
+        let v = std.json.Value.parse(line) catch { _ => {
+            // a line cut short by a crash is the last one: ignore it
+            continue
+        } }
+        let k = jstr(v, "k")
+        if first {
+            first = false
+            if k != "hdr" || jstr(v, "fp") != fp {
+                r.fatal = "the journal in this directory belongs to a different crawl (another start URL or other filters); use another --out directory"
+                return r
+            }
+            r.visited.insert(canonical(start))
+            r.jobs.push(Job { url: jstr(v, "start") })
+            continue
+        }
+        let depth = std.num.min((v.get("depth") catch { _ => std.json.Value.Null }).as_u64() ?? 0, 1_000_000_000)
+        if k == "file" {
+            // Used to write to, so only a name that a crawl gives: the journal may have been edited.
+            let name = jstr(v, "file")
+            if file_number(name) > 0 && name.ends_with(".md") && !name.contains("/") { r.names.insert(jstr(v, "url"), name) }
+            r.written = std.num.max(r.written, file_number(jstr(v, "file")))
+        } else if k == "seed" {
+            r.seeded = true
+            for u in jlist(v, "keep") { if r.visited.insert(u.clone()) { r.jobs.push(Job { url: u.clone(), depth: 1, seed: true }) } }
+            for u in jlist(v, "blk") { if r.visited.insert(u.clone()) { r.blocked.push(u.clone()) } }
+        } else if k == "page" {
+            let url = jstr(v, "url")
+            r.done.insert(url.clone())
+            r.visited.insert(canonical(url))
+            r.pages.push(CrawlPage { url: url.clone(), title: jstr(v, "title"), file: jstr(v, "file") })
+            for u in jlist(v, "keep") {
+                let _ = r.linked.insert(u.clone())
+                if r.visited.insert(u.clone()) { r.jobs.push(Job { url: u.clone(), depth: depth + 1 }) }
+            }
+            for u in jlist(v, "blk") { if r.visited.insert(u.clone()) { r.blocked.push(u.clone()) } }
+        } else if k == "hop" {
+            r.done.insert(jstr(v, "url"))
+            let _ = r.linked.insert(jstr(v, "key"))
+            // An empty `to` is a redirect that led nowhere worth going.
+            if jstr(v, "to").len() > 0 && r.visited.insert(jstr(v, "key")) { r.jobs.push(Job { url: jstr(v, "to"), depth }) }
+        } else if k == "hopblk" {
+            r.done.insert(jstr(v, "url"))
+            if r.visited.insert(jstr(v, "key")) { r.blocked.push(jstr(v, "to")) }
+        } else if k == "err" {
+            r.done.insert(jstr(v, "url"))
+            r.errors.push(jstr(v, "msg"))
+        }
+    }
+    r
+}
+
+/// Waits until the next request to the site may start: at least `delay_ns` after the one before.
+/// A pause that the site asked for meanwhile counts too.
+priv fn take_turn(m: std.sync.Mutex<Frontier>, delay_ns: u64) needs { std.sys.Clock } {
+    loop {
+        let wait = m.with { mut f =>
+            let now = std.sys.Clock.now()
+            if f.next_ns <= now { f.next_ns = now + delay_ns; 0 } else { f.next_ns - now }
+        }
+        if wait == 0 { return }
+        pause_ns(wait)
+    }
+}
+
+priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web, Pdf, Browser, std.sys.Clock, std.sys.Fs } {
     loop {
         let i = ch.recv() catch { _ => break }
+        // After a failed write, what was already handed out is dropped unfetched.
+        let halted = m.with { mut f =>
+            if f.halted {
+                f.active -= 1
+                if f.active == 0 { ch.close() }
+            }
+            f.halted
+        }
+        if halted { continue }
         let job = m.with { mut f => f.jobs[i].clone() }
-        let v = visit(job, s.o)
+        take_turn(m, s.delay_ns)
+        let v = visit(job, s.o, true)
+        if v.retry_s > 0 {
+            // The whole crawl holds back, not only this worker.
+            m.with { mut f => f.next_ns = std.num.max(f.next_ns, std.sys.Clock.now() + v.retry_s * 1_000_000_000) }
+            take_turn(m, s.delay_ns)
+            v = visit(job, s.o, false)
+        }
+        let write_failed = false
         let fresh: Vec<str> = []
         if v.links.len() > 0 {
             fresh = m.with { mut f =>
@@ -358,55 +837,184 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
             }
         }
         let (keep, blocked) = sift(fresh, s)
-        let hop_ok = v.redirect.len() > 0 && in_scope(v.redirect, s.host, s.path, s.prefix, s.o.entire_domain)
+        if v.redirect.len() > 0 && job.hops >= HOPS_MAX { v = Visit { error: "${job.url}: more than $HOPS_MAX redirects" } }
+        let hop_ok = v.redirect.len() > 0 && in_scope(v.redirect, s.host, s.path, s.prefix, s.o.entire_domain, s.o.pdf)
+            // Depth 0 is the start page, wherever it has moved to: the filters are not for it.
+            && (job.depth == 0 || url_passes(canonical(v.redirect), s.o.include, s.o.exclude))
+        // With an output directory the page is written now, under the next number.
+        let page = v.page.clone()
+        if page is .Some(p0) {
+            if s.journal.len() > 0 {
+                let q = p0.clone()
+                // The name is noted before the file is there: after a crash between the two, the page
+                // is fetched again and takes the same name.
+                let name = m.with { mut f =>
+                    let known = f.names.lookup(q.url) ?? ""
+                    if f.halted { "" } else if known.len() > 0 { known } else {
+                        f.written += 1
+                        let fresh = file_name_for(q.url, f.written - 1)
+                        jot(mut f, s, "{\"k\":\"file\",\"url\":${js(q.url)},\"file\":${js(fresh)}}")
+                        if f.halted { "" } else { fresh }
+                    }
+                }
+                // Another worker, or this one, found that nothing can be written any more.
+                if name.len() == 0 {
+                    m.with { mut f =>
+                        f.active -= 1
+                        if f.active == 0 { ch.close() }
+                    }
+                    continue
+                }
+                let ok = true
+                std.sys.Fs.write_atomic("${s.o.out}/$name", std.bytes.of_str(page_file_text(q))) catch { _ => ok = false }
+                q.file = name.clone()
+                q.markdown = ""
+                q.json = ""
+                page = if ok { .Some(q) } else { .None }
+                if !ok { write_failed = true; v.error = "${job.url}: cannot write ${s.o.out}/$name" }
+            }
+        }
         m.with { mut f =>
             f.active -= 1
-            if v.error.len() > 0 { f.errors.push(v.error.clone()) }
-            if hop_ok {
-                let k = canonical(v.redirect)
-                let key = if k == canonical(job.url) { "redirect ${v.redirect}" } else { k }
-                if f.visited.insert(key) {
-                    if robots_allowed(s.robots, url_path(v.redirect)) { f.jobs.push(Job { url: v.redirect.clone(), depth: job.depth }) } else { f.blocked.push(v.redirect.clone()) }
+            if v.error.len() > 0 {
+                f.errors.push(v.error.clone())
+                // A page that could not be written is not done: --resume tries it again.
+                if !write_failed { jot(mut f, s, "{\"k\":\"err\",\"url\":${js(job.url)},\"msg\":${js(v.error)}}") }
+            }
+            if v.redirect.len() > 0 {
+                if hop_ok {
+                    let k = canonical(v.redirect)
+                    let key = if k == canonical(job.url) { "redirect ${v.redirect}" } else { k }
+                    if f.visited.insert(key.clone()) {
+                        if robots_allowed(s.robots, filter_target(v.redirect)) {
+                            f.jobs.push(Job { url: v.redirect.clone(), depth: job.depth, hops: job.hops + 1 })
+                            jot(mut f, s, "{\"k\":\"hop\",\"url\":${js(job.url)},\"to\":${js(v.redirect)},\"key\":${js(key)},\"depth\":${job.depth}}")
+                        } else {
+                            f.blocked.push(v.redirect.clone())
+                            jot(mut f, s, "{\"k\":\"hopblk\",\"url\":${js(job.url)},\"to\":${js(v.redirect)},\"key\":${js(key)}}")
+                        }
+                    } else {
+                        jot(mut f, s, "{\"k\":\"hop\",\"url\":${js(job.url)},\"to\":\"\",\"key\":\"\",\"depth\":0}")
+                    }
+                } else {
+                    jot(mut f, s, "{\"k\":\"hop\",\"url\":${js(job.url)},\"to\":\"\",\"key\":\"\",\"depth\":0}")
                 }
             }
-            if v.page is .Some(p) {
+            if page is .Some(p) {
                 let q = p.clone()
                 q.order = i
                 f.pages.push(q)
+                jot(mut f, s, "{\"k\":\"page\",\"url\":${js(job.url)},\"depth\":${job.depth},\"title\":${js(p.title)},\"file\":${js(p.file)},\"keep\":${js_list(keep)},\"blk\":${js_list(blocked)}}")
             }
             for k in keep { if f.visited.insert(k.clone()) { f.jobs.push(Job { url: k.clone(), depth: job.depth + 1 }) } }
             for k in blocked { if f.visited.insert(k.clone()) { f.blocked.push(k.clone()) } }
+            if write_failed { f.halted = true }
             dispatch(mut f, ch, s.o.limit)
         }
     }
 }
 
-/// Crawls from `start` with `o.concurrency` workers. Each one fetches a page, converts it on its
-/// own thread and queues the links it finds. Pages come back in the order they were queued.
-pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, std.tasks.Tasks } {
+/// Crawls from `start` with up to `o.concurrency` workers (and no more than `o.per_domain`). Each
+/// one fetches a page, converts it on its own thread and queues the links it finds, at most one
+/// request starting per `o.delay_ms`. Pages come back in the order they were queued.
+pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, Pdf, Browser, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if o.out.len() == 0 { return crawl_from(start, o, "") }
+    // One crawl at a time in a directory, checked before the first request. The lock goes with the
+    // descriptor, so a crawl that was killed leaves none behind.
+    let journal = "${o.out}/$JOURNAL"
+    std.sys.Fs.make_dir_all(o.out) catch { e => return CrawlOutcome { fatal: "${o.out}: ${std.text.show(e)}" } }
+    if o.resume && !(std.sys.Fs.exists(journal) ?? false) { return CrawlOutcome { fatal: "nothing to resume: ${o.out} has no crawl journal" } }
+    let held = std.sys.Fs.open(journal, std.sys.OpenHow.Append) catch { e => return CrawlOutcome { fatal: "$journal: ${std.text.show(e)}" } }
+    let free = true
+    std.sys.Fs.lock(held, .ExclusiveNonBlocking) catch { _ => free = false }
+    let out = if free { crawl_from(start, o, journal) } else { CrawlOutcome { fatal: "another crawl is writing to ${o.out}" } }
+    std.sys.Fs.close(move held) ?? ()
+    out
+}
+
+priv fn crawl_from(start: str, o: CrawlOpts, journal: str) -> CrawlOutcome needs { Web, Pdf, Browser, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let seed = std.url.parse(start) catch { std.Malformed { .. } => return CrawlOutcome { errors: ["bad url $start"] } }
     let origin = seed.origin()
     let robots = if o.ignore_robots { Robots {} } else { load_robots(origin) }
     let extra = robots.sitemaps.clone()
-    let s = Site { host: host_key(start), path: seed.path.clone(), prefix: scope_prefix(seed.path), robots, o: o.clone() }
-    let f = Frontier { raw: [], visited: [] }
-    f.visited.insert(canonical(start))
-    f.jobs.push(Job { url: start.clone() })
-    let (keep, blocked) = sift(sitemap_urls(origin, extra, o.limit * 4), s)
-    for k in keep { if f.visited.insert(k.clone()) { f.jobs.push(Job { url: k.clone(), depth: 1 }) } }
-    for k in blocked { if f.visited.insert(k.clone()) { f.blocked.push(k.clone()) } }
+    // robots.txt can ask for a longer pause than the caller did, up to 30 s.
+    let delay_ms = std.num.max(o.delay_ms, robots.delay_ms)
+    if delay_ms > o.delay_ms { std.sys.Stdio.eprintln("robots.txt asks for a $delay_ms ms pause between requests; using it") }
+    let prior = Replay { visited: [], done: [], linked: [], names: Map.new() }
+    let fp = fingerprint(start, o)
+    if journal.len() > 0 {
+        let past = std.sys.Fs.read(journal) catch { e => return CrawlOutcome { fatal: "cannot read $journal: ${std.text.show(e)}" } }
+        if past.len() > 0 {
+            if !o.resume { return CrawlOutcome { fatal: "${o.out} holds an earlier crawl: pass --resume to continue it, or use another directory" } }
+            // A crash can cut the last line anywhere, inside a character too. End it, so that what is
+            // added now starts on a line of its own.
+            if past[past.len() - 1] != 10 && !journal_add(journal, "") { return CrawlOutcome { fatal: "cannot write $journal" } }
+            prior = replay_journal(std.text.from_utf8_lossy(past.view_of()), start, fp)
+            if prior.fatal.len() > 0 { return CrawlOutcome { fatal: prior.fatal.clone() } }
+        }
+    }
+    let s = Site { host: host_key(start), path: seed.path.clone(), prefix: scope_prefix(seed.path), robots, o: named_opts(o, start), delay_ns: delay_ms * 1_000_000, journal: journal.clone() }
+    let f = Frontier { raw: [], visited: [], names: Map.new() }
+    // How many sitemap addresses are queued in one run. Many may be dead, and `limit` counts pages.
+    let queued_max = o.limit * 4
+    if journal.len() > 0 && prior.seeded {
+        // A resumed crawl: what was discovered stays known, and only what is not done is queued.
+        f.visited = prior.visited.clone()
+        // The journal is a file anybody may have edited: its addresses pass the same rules again.
+        let seeds: u64 = 0
+        for j in prior.jobs {
+            if prior.done.contains(j.url) { continue }
+            let ours = canonical(wire_url(j.url)) == canonical(wire_url(start)) || (in_scope(j.url, s.host, s.path, s.prefix, o.entire_domain, o.pdf) && (j.depth == 0 || url_passes(canonical(j.url), o.include, o.exclude)))
+            if !ours { continue }
+            if j.seed && !prior.linked.contains(j.url) {
+                if seeds >= queued_max { let _ = f.visited.remove(j.url); continue }
+                seeds += 1
+            }
+            if robots_allowed(s.robots, filter_target(j.url)) { f.jobs.push(j.clone()) } else { f.blocked.push(j.url.clone()) }
+        }
+        f.base = prior.pages.len()
+        f.written = prior.written
+        for p in prior.pages { f.written = std.num.max(f.written, file_number(p.file)) }
+        f.names = prior.names.clone()
+        for e in prior.errors { f.errors.push(e.clone()) }
+        for b in prior.blocked { f.blocked.push(b.clone()) }
+    } else {
+        f.visited.insert(canonical(start))
+        // The start page is asked about like any other.
+        if robots_allowed(s.robots, filter_target(start)) { f.jobs.push(Job { url: start.clone() }) } else { f.blocked.push(start.clone()) }
+        // With a journal, more than this run needs is kept: --resume may come with a higher limit.
+        let cap = if journal.len() > 0 { std.num.max(queued_max, 20_000) } else { queued_max }
+        let (keep, blocked) = if o.no_sitemap { (Vec.new<str>(), Vec.new<str>()) } else { sift(sitemap_urls(origin, extra, cap, delay_ms, |u: str| -> bool { sift([u.clone()], s).0.len() > 0 }), s) }
+        // The pages take turns after the sitemaps, not on top of them.
+        if !o.no_sitemap { f.next_ns = std.sys.Clock.now() + delay_ms * 1_000_000 }
+        if journal.len() > 0 {
+            // In one go: a header without its sitemap addresses would pass for a crawl that has none.
+            if !journal_add(journal, "{\"k\":\"hdr\",\"v\":1,\"start\":${js(start)},\"fp\":${js(fp)}}\n{\"k\":\"seed\",\"keep\":${js_list(keep)},\"blk\":${js_list(blocked)}}") { return CrawlOutcome { fatal: "cannot write $journal" } }
+        }
+        for n in 0..std.num.min(keep.len(), queued_max) {
+            let k = keep[n].clone()
+            if f.visited.insert(k.clone()) { f.jobs.push(Job { url: k, depth: 1 }) }
+        }
+        for k in blocked { if f.visited.insert(k.clone()) { f.blocked.push(k.clone()) } }
+    }
     let ch: std.sync.Channel<u64> = std.sync.Channel.unbounded()
     dispatch(mut f, ch, o.limit)
     let m = std.sync.Mutex.new(f)
+    // Browsers are few, and a worker without one would only stand in line.
+    let most = if o.js.on { std.num.min(o.per_domain, JS_BROWSERS) } else { o.per_domain }
+    let workers_n = std.num.max(1, std.num.min(o.concurrency, most))
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..o.concurrency { workers.push(fork { crawl_worker(m, ch, s) }) }
+        for _ in 0..workers_n { workers.push(fork { crawl_worker(m, ch, s) }) }
         for w in move workers { std.tasks.Task.join_ok(move w) }
     }
     ch.release()
     let done = std.sync.Mutex.into_inner(move m)
     done.pages.sort_unstable_by(|a, b| a.order.cmp(b.order))
-    CrawlOutcome { pages: done.pages, errors: done.errors, robots_blocked: done.blocked }
+    let all: Vec<CrawlPage> = []
+    for p in prior.pages { all.push(p.clone()) }
+    for p in done.pages { all.push(p.clone()) }
+    CrawlOutcome { pages: all, errors: done.errors, robots_blocked: done.blocked, resumed: prior.pages.len(), halted: done.halted }
 }
 
 /// Local's file name: a 4-digit index and the URL with unsafe characters as underscores.
@@ -430,18 +1038,22 @@ pub fn file_name_for(url: str, index: u64) -> str {
     "$pad$n-$body.md"
 }
 
-/// A value on one line: control characters become spaces.
+/// A value on one line: control characters, C1 included, become spaces, so that nothing a site
+/// wrote can drive the terminal it is printed on.
 pub fn one_line(v: str) -> str {
     let out = ""
     let run: u64 = 0
     let n = v.len()
-    for i in 0..n {
+    let i: u64 = 0
+    while i < n {
         let b = v.byte(i)
-        if b < 32 || b == 127 {
+        let c1 = b == 0xc2 && i + 1 < n && v.byte(i + 1) >= 0x80 && v.byte(i + 1) < 0xa0
+        if b < 32 || b == 127 || c1 {
             if i > run { out.push(v[run..i]) }
             out.push(" ")
-            run = i + 1
-        }
+            i += if c1 { 2 } else { 1 }
+            run = i
+        } else { i += 1 }
     }
     if n > run { out.push(v[run..n]) }
     out.trim().clone()

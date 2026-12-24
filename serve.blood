@@ -8,38 +8,103 @@ priv const SERVE_QUEUE: u64 = 1024
 priv const R_SCRAPE: u32 = 0
 priv const R_HOME: u32 = 1
 priv const R_SCRAPE_V1: u32 = 2
+priv const R_SEARCH: u32 = 3
 
 priv layer ApiRoutes: http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Post, "/v2/scrape", R_SCRAPE, http.BodyPlan.Worker {})?
         b.add_with_plan(.Post, "/v1/scrape", R_SCRAPE_V1, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/v2/search", R_SEARCH, http.BodyPlan.Worker {})?
         b.add_with_plan(.Get, "/", R_HOME, http.BodyPlan.Discard)?
     }
 
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id != R_HOME { return http.Outcome.Reply(http.Response.status(meta.match_status)) }
-        http.Outcome.Reply(http.Response.ok("fcb $VERSION: POST /v2/scrape {\"url\": \"https://example.com\"}\n"))
+        http.Outcome.Reply(http.Response.ok("fcb $VERSION: POST /v2/scrape {\"url\": \"https://example.com\"} and POST /v2/search {\"query\": \"...\"}\n"))
     }
 }
 
 /// Runs each scrape on a worker thread, so a slow site holds up nobody else.
-priv layer ScrapeApi(cloud: CloudCfg): http.WorkerHandler needs { Web } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        http.Outcome.Reply(answer(std.text.from_utf8_lossy(req.body_bytes()), cloud))
+priv layer ScrapeApi(cloud: CloudCfg): http.WorkerHandler needs { Web, Pdf, Searx, Browser, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if !local_caller(req.header("Host") ?? "", req.header("Origin") ?? "") {
+            return http.Outcome.Reply(json_reply(403, "{\"success\":false,\"error\":\"only programs on this machine may use this server: the Host or Origin header names another site\"}"))
+        }
+        let text = std.text.from_utf8_lossy(req.body_bytes())
+        if meta.route_id == R_SEARCH {
+            return http.Outcome.Reply(answer_search(text, cloud))
+        }
+        http.Outcome.Reply(answer(text, cloud))
     }
 }
 
-priv fn answer(text: str, cloud: CloudCfg) -> http.Response needs { Web } {
+/// Whether a request looks like it came from a program here and not from a web page in the user's
+/// browser: a page sends its own Origin, and one that rebound its name to 127.0.0.1 sends its Host.
+pub fn local_caller(host: str, origin: str) -> bool {
+    let from = std.text.lower(origin)
+    let page = if from.starts_with("http://") { from[7..].clone() } else if from.starts_with("https://") { from[8..].clone() } else { from.clone() }
+    // HTTP/1.0 programs may send no Host; browsers always do.
+    (host.len() == 0 || local_name(std.text.lower(host))) && (from.len() == 0 || local_name(page))
+}
+
+priv fn local_name(authority: str) -> bool {
+    if authority == "[::1]" || authority.starts_with("[::1]:") { return true }
+    let colon = authority.find(":") ?? authority.len()
+    let name = authority[..colon].clone()
+    name == "localhost" || name == "localhost." || name == "127.0.0.1"
+}
+
+/// `POST /v2/search {"query": "...", "limit": 5, "lang": "es", "scrapeOptions": {...}}`. The SearXNG
+/// address is the one in the server's configuration; nothing in the request can change it. URLs
+/// that turn up in the results are scraped under the same network policy as any other URL.
+priv fn answer_search(text: str, cloud: CloudCfg) -> http.Response needs { Web, Pdf, Searx, Browser, std.sys.Clock } {
+    let v = std.json.Value.parse(text) catch {
+        _ => return json_reply(400, search_error_json("body must be JSON")),
+    }
+    let query = (v.get("query") catch { _ => std.json.Value.Null }).as_str() ?? ""
+    if query.trim().len() == 0 { return json_reply(400, search_error_json("query is required")) }
+    let so = v.get("scrapeOptions") catch { _ => std.json.Value.Null }
+    let js = js_wanted(so) catch { NoJs {} => return json_reply(400, NO_JS) }
+    let limit = std.num.min((v.get("limit") catch { _ => std.json.Value.Null }).as_u64() ?? 5, 20)
+    let lang = (v.get("lang") catch { _ => std.json.Value.Null }).as_str() ?? ""
+    let site = (v.get("site") catch { _ => std.json.Value.Null }).as_str() ?? ""
+    let out = Searx.query(SearchReq { query, limit: if limit == 0 { 5 } else { limit }, site, lang, full: (v.get("fullText") catch { _ => std.json.Value.Null }).as_bool() ?? false })
+    if out.error.len() > 0 { return json_reply(if out.busy { 429 } else { 502 }, search_error_json(out.error)) }
+    let pages: Vec<HitPage> = []
+    if so.is_object() {
+        let main_v = so.get("onlyMainContent") catch { _ => std.json.Value.Null }
+        pages = scrape_hits(out.hits, main_v.as_bool() ?? true, 30_000, 500, false, cloud, js)
+    }
+    json_reply(200, search_json(out, pages))
+}
+
+priv fn answer(text: str, cloud: CloudCfg) -> http.Response needs { Web, Pdf, Browser } {
     let v = std.json.Value.parse(text) catch {
         _ => return json_reply(400, "{\"success\":false,\"error\":\"body must be JSON\"}"),
     }
     let url_v = v.get("url") catch { _ => std.json.Value.Null }
     let url = url_v.as_str() ?? ""
     if url.len() == 0 { return json_reply(400, "{\"success\":false,\"error\":\"url is required\"}") }
+    let js = js_wanted(v) catch { NoJs {} => return json_reply(400, NO_JS) }
     let main_v = v.get("onlyMainContent") catch { _ => std.json.Value.Null }
-    let s = scrape_url(url, main_v.as_bool() ?? true, 30_000, cloud)
+    let s = scrape_url(url, main_v.as_bool() ?? true, 30_000, cloud, js)
     json_reply(if s.ok { 200 } else { 502 }, envelope(s))
 }
+
+/// `"js": true`, or a `waitFor` in milliseconds, asks for the browser. Only a server started with
+/// `--js` has one: without it `waitFor` is ignored, as it always was, and `"js": true` is an error.
+priv fn js_wanted(v: std.json.Value) -> JsOpts needs { Browser } fails { NoJs } {
+    let asked = (v.get("js") catch { _ => std.json.Value.Null }).as_bool() ?? false
+    let wait_ms = (v.get("waitFor") catch { _ => std.json.Value.Null }).as_u64() ?? 0
+    if !Browser.available() {
+        if asked { fail NoJs {} }
+        return JsOpts {}
+    }
+    JsOpts { on: asked || wait_ms > 0, wait_ms: std.num.min(wait_ms, JS_MAX_WAIT_MS) }
+}
+
+priv struct NoJs {}
+priv const NO_JS: str = "{\"success\":false,\"error\":\"this server renders no JavaScript: start it with --js\"}"
 
 priv fn json_reply(status: u16, body: str) -> http.Response {
     http.Response.text(status, body.clone()).with_content_type("application/json")
@@ -48,12 +113,12 @@ priv fn json_reply(status: u16, body: str) -> http.Response {
 priv struct ServeError { message: str }
 
 /// Serves until killed. Loopback only, like Firecrawl Local's default.
-pub fn cmd_serve(port: u16) -> u8 needs { Web, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn cmd_serve(port: u16) -> u8 needs { Web, Pdf, Searx, Browser, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     serve_api(port, cloud_cfg()) catch { ServeError { message } => { std.sys.Stdio.eprintln("serve: $message"); return 1 } }
     0
 }
 
-priv fn serve_api(port: u16, cloud: CloudCfg) needs { Web, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
+priv fn serve_api(port: u16, cloud: CloudCfg) needs { Web, Pdf, Searx, Browser, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
     let workers = std.num.min(SERVE_WORKERS, http.WorkerPool.max_workers())
     let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: SERVE_QUEUE }, workers }) catch {
         http.WorkerLimitExceeded { .. } => fail ServeError { message: "could not start $workers workers" },

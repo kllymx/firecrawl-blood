@@ -1,0 +1,164 @@
+namespace fcb
+
+test "glob patterns: * matches any run, the rest is literal and case does not matter" {
+    assert glob_match("/guide/*", "/guide/start")
+    assert glob_match("/guide/*", "/guide/")
+    assert !glob_match("/guide/*", "/guides/start")
+    assert glob_match("*.pdf", "/files/Plan.PDF")
+    assert !glob_match("*.pdf", "/files/plan.pdf?x=1")
+    assert glob_match("*.pdf*", "/files/plan.pdf?x=1")
+    assert glob_match("/a/*/c/*", "/a/b/c/d/e")
+    assert !glob_match("/a/*/c", "/a/b/c/d")
+    assert glob_match("*", "")
+    assert glob_match("", "")
+    assert !glob_match("", "x")
+    assert glob_match("/q?lang=es", "/q?lang=es")
+    assert !glob_match("/q?lang=es", "/qxlang=es")
+    assert glob_match("**/x", "/a/b/x")
+}
+
+test "include and exclude lists: exclude wins, includes must match when there are any" {
+    let inc: Vec<str> = ["/guide/*"]
+    let exc: Vec<str> = ["/guide/b*", "*.pdf"]
+    assert url_passes("https://e.com/guide/a", inc, exc)
+    assert !url_passes("https://e.com/guide/b1", inc, exc)
+    assert !url_passes("https://e.com/guide/a/plan.pdf", inc, exc)
+    assert !url_passes("https://e.com/news/x", inc, exc)
+    assert url_passes("https://e.com/news/x", [], exc)
+    assert url_passes("https://e.com/anything", [], [])
+    assert url_passes("https://e.com/guide/a?lang=en", ["*lang=en"], [])
+    assert !url_passes("https://e.com/guide/a?lang=es", ["*lang=en"], [])
+    // a pattern that starts with http is matched on the whole URL, host included
+    assert url_passes("https://e.com/caf%C3%A9/a", ["/café/*"], [])
+    assert !url_passes("https://e.com/a%20b/c", [], ["/a b/*"])
+    assert url_passes("https://e.com/caf%C3%A9", ["https://e.com/café"], [])
+    assert !url_passes("https://e.com/private", [], ["/private/*"])
+    assert !url_passes("https://e.com/private?a=1", [], ["/private/*"])
+    assert url_passes("https://e.com/guide", ["/guide/"], [])
+    assert url_passes("https://e.com/guides", [], ["/guide/*"])
+    assert url_passes("https://e.com/x", ["https://e.com/*"], [])
+    assert !url_passes("https://other.com/x", ["https://e.com/*"], [])
+    assert !url_passes("https://sub.e.com/x", [], ["http*//sub.e.com/*"])
+}
+
+test "robots.txt Crawl-delay is read for our group or for *" {
+    assert parse_robots("User-agent: *\nCrawl-delay: 5\nDisallow: /x\n").delay_ms == 5000
+    assert parse_robots("User-agent: Googlebot\nCrawl-delay: 9\n\nUser-agent: *\nCrawl-delay: 3\n").delay_ms == 3000
+    assert parse_robots("User-agent: *\nCrawl-delay: 5\n\nUser-agent: FirecrawlBot\nCrawl-delay: 1\n").delay_ms == 1000
+    assert parse_robots("User-agent: *\nDisallow: /x\n").delay_ms == 0
+    assert parse_robots("User-agent: *\nCrawl-delay: 1.5\n").delay_ms == 1500
+    assert parse_robots("User-agent: *\nCrawl-delay: -1\n").delay_ms == 0
+    // each delay is for the agents named right above it
+    assert parse_robots("User-agent: *\nCrawl-delay: 1\n\nUser-agent: SlowBot\nCrawl-delay: 30\n").delay_ms == 1000
+    assert parse_robots("User-agent: a\nUser-agent: *\nCrawl-delay: 2\n").delay_ms == 2000
+    assert parse_robots("User-agent: *\nDisallow: /x\nCrawl-delay: 3\n").delay_ms == 3000
+    // a group for us with nothing but a pause leaves the rules for everybody in force
+    let ours = parse_robots("User-agent: *\nDisallow: /p\nCrawl-delay: 9\n\nUser-agent: FirecrawlAgent\nCrawl-delay: 1\n")
+    assert !robots_allowed(ours, "/p") && ours.delay_ms == 1000
+    // it does not end the list of agents that the rules below are for
+    assert !robots_allowed(parse_robots("User-agent: *\nCrawl-delay: 1\nUser-agent: otherbot\nDisallow: /p\n"), "/p")
+    assert parse_robots("User-agent: *\nCrawl-delay: soon\n").delay_ms == 0
+}
+
+priv fn polite_site() -> http.ClientStubConfig {
+    http.ClientStubConfig {
+        routes: [
+            page_route("/robots.txt", "User-agent: *\nDisallow: /private\n"),
+            page_route("/", "<main><p>Home</p><a href=\"/guide/a\">a</a><a href=\"/news/x\">n</a><a href=\"/private/p\">p</a></main>"),
+            page_route("/guide/a", "<main><p>Guide A</p><a href=\"/guide/b\">b</a></main>"),
+            page_route("/guide/b", "<main><p>Guide B</p></main>"),
+            page_route("/news/x", "<main><p>News</p></main>"),
+        ],
+        default_reply: .Some(.Ok { status: 404 }),
+    }
+}
+
+test "crawl include and exclude apply to what is queued, not to the start page" {
+    provide { NoBrowser, std.sys.Host, http.Client.Stub(polite_site()), Direct, PdfOff("off"), std.tasks.PoolTasks } {
+        let r = crawl_site("https://e.com/", CrawlOpts { concurrency: 2, include: ["/guide/*"] })
+        assert r.pages.len() == 3
+        let r2 = crawl_site("https://e.com/", CrawlOpts { concurrency: 2, exclude: ["/guide/*"] })
+        assert r2.pages.len() == 2
+        let r3 = crawl_site("https://e.com/", CrawlOpts { concurrency: 2, include: ["/nothing/*"] })
+        assert r3.pages.len() == 1
+    }
+}
+
+test "a crawl into a directory writes pages as they finish and a journal, and can be resumed" {
+    provide { NoBrowser, std.sys.Host, http.Client.Stub(polite_site()), Direct, PdfOff("off"), std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new() catch { _ => return }
+        let out = dir.path()
+        let first = crawl_site("https://e.com/", CrawlOpts { concurrency: 1, limit: 2, out: out.clone() })
+        assert first.fatal == ""
+        assert first.pages.len() == 2
+        assert first.pages[0].file.starts_with("0001-")
+        // the same directory again without --resume is refused
+        let again = crawl_site("https://e.com/", CrawlOpts { concurrency: 1, limit: 2, out: out.clone() })
+        assert again.fatal.contains("--resume")
+        let rest = crawl_site("https://e.com/", CrawlOpts { concurrency: 1, limit: 10, out: out.clone(), resume: true })
+        assert rest.fatal == ""
+        assert rest.resumed == 2
+        assert rest.pages.len() == 4
+        assert rest.pages[3].file.starts_with("0004-")
+        // other filters make it another crawl
+        let other = crawl_site("https://e.com/", CrawlOpts { concurrency: 1, out: out.clone(), resume: true, include: ["/guide/*"] })
+        assert other.fatal.contains("different crawl")
+        dir.close() ?? ()
+    }
+}
+
+priv fn barred(rule: str, path: str) -> bool {
+    !robots_allowed(parse_robots("User-agent: *\nDisallow: $rule\n"), path)
+}
+
+test "robots rules: wildcards, anchors, queries, and one spelling for each path" {
+    assert barred("/*.pdf$", "/x.pdf.y.pdf")
+    assert !barred("/*.pdf$", "/x.pdf.html")
+    assert barred("/*/print$", "/a/print/b/print")
+    assert !barred("/*/print$", "/a/print/b")
+    assert barred("/a*b*c", "/a--b--c--d")
+    assert !barred("/a*b*c", "/a--c--b")
+    assert barred("/a$", "/a")
+    assert !barred("/a$", "/ab")
+    assert barred("*", "/")
+    assert barred("/search?q=", "/search?q=1")
+    assert barred("/*?session=", "/a?session=9")
+    assert barred("/café", "/caf%c3%a9")
+    assert barred("/~u", "/%7Eu/a")
+    assert robots_form("/%7Ea%2fb%zz%", true) == "/~a%2Fb%zz%"
+    assert barred("/a-%2A.html", "/a-*.html")
+    assert !barred("/a-%2A.html", "/a-b.html")
+    assert barred("/a%24b", "/a$$b")
+    assert barred("/a$$b", "/a$$b")
+    assert barred("/*$$b$$", "/a/$$b")
+    assert !barred("/*$$b$$", "/a/$$bc")
+    assert barred("/a b", "/a%20b")
+    assert barred("/a{b}?q='", "/a%7Bb%7D?q=%27")
+    let both = parse_robots("\u{feff}User-agent: *\rDisallow: /a\rAllow: /a/b\r")
+    assert !robots_allowed(both, "/a/c")
+    assert robots_allowed(both, "/a/b/c")
+    assert parse_robots("User-agent: *\nCrawl-delay: 18446744073709552\n").delay_ms == 30000
+}
+
+test "a robots.txt that is cut short is cut at a line" {
+    let pad = "#".repeat(524288 - "User-agent: *\n".len() - "\nDisallow: /".len())
+    let r = parse_robots("User-agent: *\n$pad\nDisallow: /private\nAllow: /x\n")
+    assert robots_allowed(r, "/")
+}
+
+test "only programs on this machine may use serve" {
+    for h in ["127.0.0.1:3002", "localhost", "LOCALHOST.:80", "[::1]:3002", ""] { assert local_caller(h, "") }
+    for h in ["example.org", "127.0.0.1.example.org", "localhost.example.org", "[::1].example.org", "10.0.0.1"] { assert !local_caller(h, "") }
+    for o in ["http://localhost:5173", "https://localhost"] { assert local_caller("localhost", o) }
+    for o in ["null", "file://", "https://example.org", "http://localhost.example.org"] { assert !local_caller("localhost", o) }
+}
+
+test "what a site wrote is printed without control characters, C1 included" {
+    assert one_line("a\u{1b}[2J\u{9b}31m\r\nb") == "a [2J 31m  b"
+    assert one_line("ñandú €") == "ñandú €"
+}
+
+test "an address is a site of its own" {
+    assert site_domain("10.0.0.1") == "10.0.0.1"
+    assert site_domain("a.b.co.uk") == "b.co.uk"
+}

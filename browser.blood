@@ -1,0 +1,747 @@
+/// JavaScript rendering, off unless asked for (`--js`): a page is loaded in a local Chromium and
+/// what comes back is the document after its scripts ran.
+///
+/// Chromium is given no network at all. Its proxy is a name that does not exist and its resolver
+/// answers nothing, so WebSocket, WebRTC, WebTransport and anything else that opens a connection by
+/// itself fails. The only way out is the DevTools `Fetch` domain: Chromium stops at each request,
+/// fcb makes it with its own client and hands the answer back. So redirects, subresources and
+/// `fetch()` calls go through the same network policy as any other URL, checked on the address that
+/// is actually dialled, and there is no second resolver to disagree with (DNS rebinding).
+///
+///   - Every request goes out under the public-only policy. The exception is a page whose own URL
+///     names a private address or localhost, when the command allows it: then the command's policy
+///     applies to that origin, for as long as the page stays on it. Once the page moves anywhere
+///     else, that origin is closed too, so a public page can never reach your LAN.
+///   - Chromium keeps its own sandbox. fcb never passes `--no-sandbox`; without a usable sandbox the
+///     browser refuses to start and fcb says so.
+///   - DevTools speaks over a pipe, not a port. When fcb dies, however it dies, the pipe closes,
+///     Chromium exits and the shell that started it removes the profile directory.
+///   - Limits: time, requests and bytes per page, private memory of the browser's processes
+///     (Linux), and browsers at once.
+namespace fcb
+
+/// Browsers running at once in this process; the rest wait.
+pub const JS_BROWSERS: u64 = 2
+/// Requests one page may make, how many at a time, and the bytes they may add up to.
+priv const JS_MAX_REQUESTS: u64 = 400
+priv const JS_FETCHERS: u64 = 6
+priv const JS_MAX_BYTES: u64 = 67108864
+/// The most one subresource may weigh, gzip undone. Six at a time stay below the page's total.
+priv const JS_MAX_PART: u64 = 8388608
+/// Renders under way or waiting in `serve`, whose workers also do plain scrapes; and elsewhere.
+pub const JS_PLACES_SERVE: u64 = 10
+pub const JS_PLACES: u64 = 64
+/// Longest message taken from Chromium (the rendered document is one).
+priv const JS_MAX_MESSAGE: u64 = 67108864
+pub const JS_MAX_MEMORY_MB: u64 = 1536
+/// The page counts as settled when nothing has been in flight for this long.
+priv const JS_QUIET_NS: u64 = 500_000_000
+/// How long to wait for that after the load event (and `waitFor`) before taking what there is.
+priv const JS_SETTLE_NS: u64 = 5_000_000_000
+pub const JS_MAX_WAIT_MS: u64 = 60_000
+
+pub struct JsError {
+    pub detail: str
+    /// The browser itself failed, as opposed to the site.
+    pub browser: bool = false
+}
+
+/// How a command wants its pages rendered; `on: false` is the plain fetch.
+pub struct JsOpts {
+    pub on: bool = false
+    pub wait_ms: u64 = 0
+    /// The address the user gave. Its origin is the only one that may be private: not a link,
+    /// not a redirect, not a search result.
+    pub named: str = ""
+}
+
+/// Rendering as a service. `follow: false` answers a redirect (HTTP or script) as a redirect.
+pub shareable service Browser {
+    fn render(url: str, timeout_ms: u64, js: JsOpts, follow: bool) -> http.ClientResponse fails { JsError };
+    fn available() -> bool;
+}
+
+/// The way out for everything a page asks for: public addresses only, whatever the command allows.
+pub shareable service PublicWeb {
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError };
+}
+
+pub layer PublicOnly: PublicWeb needs { Web } {
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } { Web.send(req, false)? }
+}
+
+/// Runs without `--js`: nothing asks.
+pub layer NoPublicWeb: PublicWeb {
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+        fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: http.RequestError.Transport { detail: "off" } }
+    }
+}
+
+/// Runs without `--js`.
+pub layer NoBrowser: Browser {
+    fn render(_url: str, _timeout_ms: u64, _js: JsOpts, _follow: bool) -> http.ClientResponse fails { JsError } {
+        fail JsError { detail: "javascript rendering is off", browser: true }
+    }
+    fn available() -> bool { false }
+}
+
+pub struct BrowserSetup { pub exe: str, pub tmp: str, pub problem: str, pub memory_mb: u64 }
+
+/// The browser to use: `--browser`, else FCB_CHROMIUM, else the first of the usual places.
+pub fn browser_setup(flag: str) -> BrowserSetup needs { std.sys.Env, std.sys.Fs } {
+    let tmp = whole_path(std.sys.temp_dir())
+    // Chromium puts a socket below its profile, and the path of a socket has to be short.
+    if tmp.len() > 30 { tmp = "/tmp" }
+    let memory_mb = std.num.min(JS_MAX_MEMORY_MB, std.num.parse_u64(std.sys.Env.var("FCB_JS_MAX_MEMORY_MB") ?? "") ?? JS_MAX_MEMORY_MB)
+    let asked = whole_path(if flag.len() > 0 { flag.clone() } else { std.sys.Env.var("FCB_CHROMIUM") ?? "" })
+    if asked.len() > 0 {
+        if std.sys.Fs.exists(asked) ?? false { return BrowserSetup { exe: asked, tmp, problem: "", memory_mb } }
+        return BrowserSetup { exe: "", tmp, problem: "the browser $asked does not exist (--browser, FCB_CHROMIUM)", memory_mb }
+    }
+    for p in ["/usr/bin/chromium", "/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/opt/google/chrome/chrome",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium"] {
+        if std.sys.Fs.exists(p) ?? false { return BrowserSetup { exe: p.clone(), tmp, problem: "", memory_mb } }
+    }
+    BrowserSetup { exe: "", tmp, problem: "no Chromium found for --js: install one, or name it with --browser PATH or FCB_CHROMIUM", memory_mb }
+}
+
+/// Whether `host` is itself a private address or localhost, so that no DNS answer can make it so.
+pub fn names_private_host(host: str) -> bool {
+    let h = std.text.lower(host)
+    if h.starts_with("[") && h.ends_with("]") { h = h[1..(h.len() - 1)].clone() }
+    if h.ends_with(".") { h = h[..(h.len() - 1)].clone() }
+    h == "localhost" || h.ends_with(".localhost") || http.is_private(h)
+}
+
+// ---------------------------------------------------------------- requests, made for the browser
+
+/// One paused request, as a worker needs it.
+pub struct Ask {
+    id: str = ""
+    session: str = ""
+    method: str = "GET"
+    url: str = ""
+    headers: Vec<http.ClientHeader> = []
+    body: Vec<u8> = []
+    main: bool = false
+    open: bool = false
+    timeout_ms: u64 = 0
+    max: u64 = 0
+    /// Which of the page's documents this is, counting from 1.
+    turn: u64 = 0
+}
+
+/// What came of it: the command that answers Chromium, and the response when it was the document's.
+pub struct Answer {
+    command: str = ""
+    session: str = ""
+    request: str = ""
+    size: u64 = 0
+    /// What was set aside for it out of the page's bytes.
+    max: u64 = 0
+    main: bool = false
+    turn: u64 = 0
+    response: Option<http.ClientResponse> = .None
+    error: str = ""
+}
+
+/// Headers fcb decides itself, and client hints that would name another browser.
+priv fn own_header(name: str) -> bool {
+    let n = std.text.lower(name)
+    n == "host" || n == "connection" || n == "content-length" || n == "accept-encoding" || n == "transfer-encoding"
+        || n == "user-agent" || n == "upgrade" || n == "te" || n == "trailer" || n == "expect" || n.starts_with("proxy-") || n.starts_with("sec-ch-")
+}
+
+priv fn method_of(m: str) -> Option<http.Method> {
+    if m == "GET" { return .Some(http.Method.Get) }
+    if m == "HEAD" { return .Some(http.Method.Head) }
+    if m == "POST" { return .Some(http.Method.Post) }
+    if m == "OPTIONS" { return .Some(http.Method.Options) }
+    .None
+}
+
+priv fn ask_request(a: Ask) -> Option<http.ClientRequest> {
+    let base = request(a.url, a.timeout_ms)
+    let .Some(m) = method_of(a.method) else { return .None }
+    let r = http.ClientRequest { method: m, ..base }
+        .with_max_response_bytes(a.max)
+    for h in a.headers {
+        if own_header(h.name) { continue }
+        let v = std.text.from_utf8_lossy(h.value.view_of())
+        r = r.clone().with_header(h.name, v) catch { _ => r }
+    }
+    if a.body.len() > 0 { r = r.with_bytes_body(a.body.clone()) }
+    .Some(r)
+}
+
+priv fn fail_command(id: str, reason: str) -> str {
+    "\"method\":\"Fetch.failRequest\",\"params\":{\"requestId\":${std.json.encode(id)},\"errorReason\":\"$reason\"}"
+}
+
+pub fn fulfill_command(id: str, status: u64, headers: [http.ClientHeader], body: [u8]) -> str {
+    // The phrase is there for the codes Chromium has no name for (520 and the like).
+    let out = "\"method\":\"Fetch.fulfillRequest\",\"params\":{\"requestId\":${std.json.encode(id)},\"responseCode\":$status,\"responsePhrase\":\"Status\",\"responseHeaders\":["
+    let first = true
+    for h in headers {
+        let n = std.text.lower(h.name)
+        if n == "content-encoding" || n == "content-length" || n == "transfer-encoding" || n == "connection" { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"name\":${std.json.encode(h.name)},\"value\":${std.json.encode(std.text.from_utf8_lossy(h.value.view_of()))}}")
+    }
+    out.push("],\"body\":\"")
+    std.enc.push_base64(mut out, body, body.len, std.enc.Base64.Standard)
+    out.push("\"}")
+    out
+}
+
+priv fn answer_ask(a: Ask) -> Answer needs { Web, PublicWeb } {
+    let no = Answer { session: a.session.clone(), request: a.id.clone(), max: a.max, main: a.main, turn: a.turn }
+    let .Some(req) = ask_request(a) else {
+        no.command = fail_command(a.id, "BlockedByClient")
+        no.error = "${a.method} is not sent"
+        return no
+    }
+    let got: Result<http.ClientResponse, http.ClientError> = if a.open { try Web.send(req, false) } else { try PublicWeb.send(req) }
+    match got {
+        .Err(e) => {
+            no.command = fail_command(a.id, "ConnectionFailed")
+            no.error = std.text.show(e)
+            // Too much was still downloaded: it counts, or a page could go on asking for more.
+            if no.error.contains(" bytes over ") || no.error.contains("too large") { no.size = a.max }
+            no
+        },
+        .Ok(r) => {
+            let status = r.status.to_u64()
+            let body = plain_body(r, a.max)
+            if status < 200 || status > 599 || body is .None {
+                no.command = fail_command(a.id, "Failed")
+                no.error = "the answer (HTTP $status) could not be decoded"
+                no.size = if (r.header("Content-Encoding") ?? "").contains("gzip") { a.max } else { r.bytes().len }
+                return no
+            }
+            let b = body ?? []
+            let kept = with_plain_body(r, b)
+            kept.url = a.url.clone()
+            Answer {
+                command: fulfill_command(a.id, status, r.headers.entries(), b.view_of()),
+                session: a.session.clone(), request: a.id.clone(), max: a.max, size: b.len(), main: a.main, turn: a.turn,
+                response: if a.main { .Some(kept) } else { .None },
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------- the DevTools conversation
+
+priv fn field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+
+/// Reads one `Fetch.requestPaused` event.
+priv fn read_ask(params: std.json.Value, session: str) -> (Ask, str, str) {
+    let a = Ask { id: field(params, "requestId"), session: session.clone() }
+    let kind = field(params, "resourceType")
+    let frame = field(params, "frameId")
+    if params.get_view("request") is .Some(rq) {
+        a.method = field(rq, "method")
+        a.url = field(rq, "url")
+        if rq.get_view("headers") is .Some(hs) {
+            match hs {
+                std.json.Value.Object { keys, values } => for i in 0..keys.len() {
+                    a.headers.push(http.ClientHeader { name: keys.get(i).clone(), value: std.bytes.of_str(values.get(i).as_str() ?? "") })
+                },
+                _ => (),
+            }
+        }
+        if rq.get_view("postDataEntries") is .Some(es) {
+            for i in 0..es.len() {
+                let .Some(e) = es.at_view(i) else { continue }
+                let part = std.enc.base64_decode_vec(std.bytes.of_str(field(e, "bytes")), std.enc.Base64.Standard) catch { _ => continue }
+                for b in part { a.body.push(b) }
+            }
+        }
+    }
+    (a, kind, frame)
+}
+
+/// The state of one page load.
+pub struct Load {
+    next_id: u64 = 0
+    session: str = ""
+    frame: str = ""
+    inbox: std.bytes.Bytes
+    scanned: u64 = 0
+    outbox: std.bytes.Bytes
+    asked: u64 = 0
+    /// Requests waiting for a turn, in order: only as many are under way as there are workers.
+    waiting: Vec<Ask> = []
+    inflight: u64 = 0
+    bytes: u64 = 0
+    reserved: u64 = 0
+    /// The origin the command's own policy still covers; empty once the page has left it.
+    home: str = ""
+    /// Command ids of answers given, so that one Chromium turns down does not hang the page.
+    given: Map<u64, Answer>
+    turned_down: bool = false
+    documents: u64 = 0
+    loaded_at: u64 = 0
+    /// `loaded_at` of the document a pending navigation would replace.
+    loaded_before: u64 = 0
+    quiet_at: u64 = 0
+    main: Option<http.ClientResponse> = .None
+    main_url: str = ""
+    /// The document before `main`, until Chromium has taken `main`.
+    old_main: Option<http.ClientResponse> = .None
+    old_url: str = ""
+    old_loaded: u64 = 0
+    error: str = ""
+    /// With `follow: false`: where the page wants to go.
+    moved: str = ""
+}
+
+priv fn js_fail(d: str) -> JsError { JsError { detail: "javascript: $d", browser: true } }
+
+priv fn Load.queue(mut l: Load, body: str, session: str) -> u64 {
+    l.next_id += 1
+    let s = if session.len() > 0 { ",\"sessionId\":${std.json.encode(session)}" } else { "" }
+    l.outbox.push_str("{\"id\":${l.next_id}$s,$body}")
+    l.outbox.push_byte(0)
+    l.next_id
+}
+
+/// Moves bytes both ways for at most `wait_ns`: never blocks on a browser that stopped reading.
+priv fn Load.pump(mut l: Load, mut c: std.sys.IoChild, wait_ns: u64) fails { JsError } {
+    let sent: u64 = 0
+    while sent < l.outbox.len() {
+        let n = c.write_some(l.outbox.view_of()[sent..l.outbox.len()]) catch {
+            e => {
+                if e.kind is std.sys.IoKind.WouldBlock { break }
+                fail js_fail("the browser closed the connection")
+            }
+        }
+        sent += n
+    }
+    l.outbox.consume(sent)
+    let before = l.inbox.len()
+    let got = c.read_stdout_within(mut l.inbox, if l.outbox.len() > 0 { 2_000_000 } else { wait_ns }) catch {
+        e => {
+            if e.kind is std.sys.IoKind.TimedOut { return }
+            fail js_fail("the browser closed the connection: ${std.text.show(e)}")
+        }
+    }
+    if got == 0 && l.inbox.len() == before { fail js_fail("the browser exited") }
+    if l.inbox.len() > JS_MAX_MESSAGE { fail js_fail("the page is larger than $JS_MAX_MESSAGE bytes") }
+}
+
+/// The next whole message, if one has arrived.
+priv fn Load.next(mut l: Load) -> Option<std.json.Value> {
+    loop {
+        let n = l.inbox.len()
+        let z = std.bytes.find(l.inbox.view_of(), l.scanned, n, b"\x00")
+        if z >= n { l.scanned = n; return .None }
+        let v = std.json.Value.parse_bytes(l.inbox.view_of()[0..z]) catch { _ => std.json.Value.Null }
+        l.inbox.consume(z + 1)
+        l.scanned = 0
+        if !v.is_null() { return .Some(v) }
+    }
+}
+
+/// Handles one event or reply. Requests worth making join the line (see `Load.dispatch`).
+pub fn Load.event(mut l: Load, v: std.json.Value, follow: bool) needs { std.sys.Clock } {
+    if v.get_view("error") is .Some(_) && v.get_view("id") is .Some(id) {
+        // An answer Chromium would not take. The request would wait for ever.
+        if l.given.remove(id.as_u64() ?? 0) is .Some(a) {
+            let _ = l.queue(fail_command(a.request, "Failed"), a.session)
+            if !a.main || a.turn != l.documents { return }
+            let .Some(old) = l.old_main else { l.turned_down = true; return }
+            // The page called its move off: it is still the one that was there.
+            l.main = .Some(old.clone())
+            l.main_url = l.old_url.clone()
+            l.loaded_at = if l.old_loaded > 0 { l.old_loaded } else { std.sys.Clock.now() }
+            l.loaded_before = l.loaded_at
+        }
+        return
+    }
+    if v.get_view("id") is .Some(id) { let _ = l.given.remove(id.as_u64() ?? 0); return }
+    let m = field(v, "method")
+    let session = field(v, "sessionId")
+    let .Some(params) = v.get_view("params") else { return }
+    // A page whose loading a move interrupted never fires `load`: Chromium only says it stopped.
+    let stopped = m == "Page.frameStoppedLoading" && field(params, "frameId") == l.frame && l.main is .Some(_) && l.loaded_at == 0
+    if m == "Page.loadEventFired" || stopped {
+        l.loaded_at = std.sys.Clock.now()
+        // It may be the old document's, with a move under way that comes to nothing.
+        l.loaded_before = l.loaded_at
+        return
+    }
+    if m == "Page.javascriptDialogOpening" {
+        let _ = l.queue("\"method\":\"Page.handleJavaScriptDialog\",\"params\":{\"accept\":false}", session)
+        return
+    }
+    if m == "Inspector.targetCrashed" || m == "Target.targetCrashed" { l.error = "javascript: the page crashed the browser tab"; return }
+    if m != "Fetch.requestPaused" { return }
+    let (a, kind, frame) = read_ask(params, session)
+    l.quiet_at = std.sys.Clock.now()
+    let accept = ""
+    for h in a.headers { if std.text.lower(h.name) == "accept" { accept = std.text.from_utf8_lossy(h.value.view_of()) } }
+    let main = kind == "Document" && frame == l.frame
+    // Nothing that cannot change the text: pictures, video, fonts, other frames, beacons, endless streams.
+    let useless = kind == "Image" || kind == "Media" || kind == "Font" || kind == "Ping" || kind == "Prefetch" || kind == "CSPViolationReport"
+        || kind == "EventSource" || kind == "Manifest" || accept.contains("text/event-stream") || (kind == "Document" && !main)
+    if kind == "Stylesheet" {
+        // Empty, not refused: some loaders give up on a page whose stylesheet failed.
+        let ok = [http.ClientHeader { name: "Content-Type", value: b"text/css".to_vec() }, http.ClientHeader { name: "Access-Control-Allow-Origin", value: b"*".to_vec() }]
+        let _ = l.queue(fulfill_command(a.id, 200, ok, b""), session)
+        return
+    }
+    let web = a.url.starts_with("http://") || a.url.starts_with("https://")
+    l.asked += 1
+    if useless || !web || l.asked > JS_MAX_REQUESTS || l.bytes > JS_MAX_BYTES {
+        let _ = l.queue(fail_command(a.id, "BlockedByClient"), session)
+        return
+    }
+    if main {
+        // A page that will not stop reloading: what there is, is what it gets.
+        if l.documents >= 11 && l.main is .Some(_) {
+            let _ = l.queue(fail_command(a.id, "Aborted"), session)
+            return
+        }
+        l.documents += 1
+        // Loading the same address again is the page's own business; anywhere else is the caller's.
+        if !follow && l.main is .Some(_) && canonical(a.url) != canonical(l.main_url) {
+            // A page that has loaded is kept, wherever its script goes next (a login, a download).
+            if l.loaded_at > 0 {
+                let _ = l.queue(fail_command(a.id, "Aborted"), session)
+                return
+            }
+            // The page's script moved on: the caller decides about the new address.
+            l.moved = a.url.clone()
+            let _ = l.queue(fail_command(a.id, "BlockedByClient"), session)
+            return
+        }
+        if l.documents > 11 { l.error = "too many redirects"; return }
+        a.turn = l.documents
+        l.loaded_at = 0
+    }
+    let origin = (std.url.parse(a.url) catch { _ => { let _ = l.queue(fail_command(a.id, "BlockedByClient"), session); return } }).origin()
+    a.main = main
+    if main && origin != l.home { l.home = "" }
+    a.open = l.home.len() > 0 && origin == l.home
+    l.waiting.push(move a)
+}
+
+/// Starts waiting requests while there are workers and bytes to spare. Each one is lent a share of
+/// the page's bytes, so what is under way can never add up to more than the page's limit.
+pub fn Load.dispatch(mut l: Load, jobs: std.sync.Channel<Ask>, deadline: u64) needs { std.sys.Clock } {
+    let started: u64 = 0
+    while started < l.waiting.len() && l.inflight < JS_FETCHERS {
+        let a = l.waiting[started].clone()
+        let left = JS_MAX_BYTES - std.num.min(JS_MAX_BYTES, l.bytes + l.reserved)
+        let share = std.num.min(if a.main { MAX_BODY } else { JS_MAX_PART }, left)
+        if share == 0 {
+            if l.inflight > 0 { break }
+            let _ = l.queue(fail_command(a.id, "BlockedByClient"), a.session)
+            started += 1
+            continue
+        }
+        let now = std.sys.Clock.now()
+        a.max = share
+        let spare = if deadline > now { deadline - now } else { 0 }
+        // A part that never comes is given up a little before the page is, so that the page can go on
+        // without it and be read whole.
+        if !a.main { spare -= std.num.min(spare / 4, 1_000_000_000) }
+        a.timeout_ms = std.num.max(spare / 1_000_000, 1)
+        l.reserved += share
+        l.inflight += 1
+        started += 1
+        let _ = jobs.try_send(move a)
+    }
+    if started > 0 {
+        let rest: Vec<Ask> = []
+        for i in started..l.waiting.len() { rest.push(l.waiting[i].clone()) }
+        l.waiting = rest
+    }
+}
+
+/// Whether a browser shows such a file in the page's place, rather than saving it.
+priv fn shows(r: http.ClientResponse) -> bool {
+    let t = std.text.lower(r.header("Content-Type") ?? "")
+    is_text_type(t) || t.contains("json") || t.contains("pdf") || t.starts_with("image/")
+}
+
+/// Why a redirect cannot be followed, or nothing. Chromium would wait for ever on one to `mailto:`.
+priv fn bad_redirect(r: http.ClientResponse) -> str {
+    if r.status < 300 || r.status >= 400 { return "" }
+    let to = r.header("Location") ?? return ""
+    let u = std.url.resolve(r.url, to) catch { _ => return "a redirect to something that is not a URL" }
+    if u.scheme == "http" || u.scheme == "https" { "" } else { "a redirect must stay http or https" }
+}
+
+priv fn is_download(r: http.ClientResponse) -> bool {
+    std.text.lower((r.header("Content-Disposition") ?? "").trim()).starts_with("attachment")
+}
+
+priv fn Load.settle(mut l: Load, r: Answer, follow: bool) needs { std.sys.Clock } {
+    l.inflight -= 1
+    l.reserved -= r.max
+    l.bytes += r.size
+    l.quiet_at = std.sys.Clock.now()
+    if r.main && r.turn != l.documents {
+        // The page has already moved on to another document: this one is nobody's.
+        let _ = l.queue(fail_command(r.request, "Aborted"), r.session)
+        return
+    }
+    let saved = r.response is .Some(resp) && (is_download(resp) || resp.status == 204 || resp.status == 205 || (resp.is_ok() && !shows(resp)))
+    let wrong = r.error.clone()
+    if follow && wrong.len() == 0 && r.main && r.response is .Some(resp) { wrong = bad_redirect(resp) }
+    if r.main && (wrong.len() > 0 || saved) && l.main is .Some(_) {
+        // A move that failed, or a file to save. Aborted, it leaves the page that was there as it was.
+        let _ = l.queue(fail_command(r.request, "Aborted"), r.session)
+        l.loaded_at = l.loaded_before
+        return
+    }
+    let id = l.queue(r.command, r.session)
+    if r.error.len() == 0 { l.given.insert(id, Answer { session: r.session.clone(), request: r.request.clone(), main: r.main, turn: r.turn }) }
+    if !r.main { return }
+    if wrong.len() > 0 { l.error = wrong; return }
+    if r.response is .Some(resp) {
+        let st = resp.status.to_u64()
+        if follow && st >= 300 && st < 400 && resp.header("Location") is .Some(_) { return }
+        if l.main is .Some(old) { l.old_main = .Some(old.clone()) }
+        l.old_url = l.main_url.clone()
+        l.old_loaded = l.loaded_before
+        l.main = .Some(resp.clone())
+        l.loaded_at = 0
+        l.loaded_before = 0
+        l.main_url = resp.url.clone()
+    }
+}
+
+/// Sends a command and waits for its result, handling whatever else arrives meanwhile.
+priv fn Load.call(mut l: Load, mut c: std.sys.IoChild, body: str, session: str, deadline: u64) -> std.json.Value needs { std.sys.Clock } fails { JsError } {
+    let id = l.queue(body, session)
+    loop {
+        while l.next() is .Some(v) {
+            if v.get_view("id") is .Some(got) {
+                if (got.as_u64() ?? 0) != id { continue }
+                if v.get_view("error") is .Some(e) { fail js_fail("the browser refused a command: ${field(e, "message")}") }
+                return v.get("result") catch { _ => std.json.Value.Null }
+            }
+            // A dialog would hold the page, and with it the answer.
+            if field(v, "method") == "Page.javascriptDialogOpening" {
+                let _ = l.queue("\"method\":\"Page.handleJavaScriptDialog\",\"params\":{\"accept\":false}", field(v, "sessionId"))
+            }
+        }
+        if std.sys.Clock.now() >= deadline { fail js_fail("the page kept the browser busy past the time limit") }
+        l.pump(mut c, 50_000_000)?
+    }
+}
+
+/// Private memory, in bytes, of the processes in group `pgid` (Linux; 0 elsewhere).
+priv fn group_memory(pgid: u32) -> u64 needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let total: u64 = 0
+    let want = std.text.show(pgid)
+    for e in std.sys.Fs.list("/proc") ?? [] {
+        let b = e.name.byte(0)
+        if b < '0' || b > '9' { continue }
+        let st = std.sys.Fs.read_text("/proc/${e.name}/stat") catch { _ => continue }
+        let close = st.rfind(")") ?? continue
+        let f = st[(close + 1)..].trim().split(" ")
+        if f.len() < 3 || f[2] != want { continue }
+        let sm = (std.sys.Fs.read_text("/proc/${e.name}/statm") catch { _ => continue }).split(" ")
+        if sm.len() < 3 { continue }
+        let rss = std.num.parse_u64(sm[1]) ?? 0
+        let shared = std.num.parse_u64(sm[2]) ?? 0
+        if rss > shared { total += (rss - shared) * 4096 }
+    }
+    total
+}
+
+// ---------------------------------------------------------------- the browser process
+
+/// Starts the browser with DevTools on descriptors 3 and 4, and removes its directory when it is
+/// gone; a signal meant for everybody does not stop it from doing that. The program and its arguments arrive as positional parameters, never as shell text.
+priv const LAUNCH: str = "ulimit -c 0; trap : TERM INT HUP; \"$$@\" 3<&0 4>&1 </dev/null >/dev/null 2>\"$$HOME/stderr\"; c=$$?; [ $$c = 0 ] || head -c 4000 \"$$HOME/stderr\" >&2; cd /; rm -rf -- \"$$HOME\"; exit $$c"
+
+pub fn browser_args(exe: str, dir: str) -> Vec<str> {
+    [
+        "-c", LAUNCH.clone(), "fcb-browser", exe.clone(),
+        "--headless", "--remote-debugging-pipe", "--user-data-dir=$dir/profile",
+        // No network of its own.
+        "--proxy-server=http://fcb.invalid:1", "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND",
+        "--disable-quic", "--dns-prefetch-disable", "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-background-networking", "--disable-component-update",
+        "--disable-domain-reliability", "--disable-sync", "--no-pings",
+        "--block-new-web-contents", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-default-apps",
+        "--disable-breakpad", "--disable-gpu", "--mute-audio", "--password-store=basic", "--use-mock-keychain", "--log-level=3",
+        "--js-flags=--max-old-space-size=512", "--user-agent=$UA", "--lang=en-US", "about:blank",
+    ]
+}
+
+/// Loads `url` in a browser of its own and returns the document's response, its body replaced by
+/// the document as it stood once the scripts had run. Anything that is not HTML comes back as it is.
+priv fn render_page(setup: BrowserSetup, url: str, timeout_ms: u64, wait_ms: u64, named: str, follow: bool, web: std.sync.Channel<Ask>, back: std.sync.Channel<Answer>) -> http.ClientResponse
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { JsError } {
+    let u = std.url.parse(url) catch { _ => fail JsError { detail: "bad url $url" } }
+    if u.scheme != "http" && u.scheme != "https" { fail JsError { detail: "bad url $url" } }
+    let open_origin = if names_private_host(u.host) && u.origin() == origin_of(named) { u.origin() } else { "" }
+    let rnd = std.sys.Random.bytes(8) catch { _ => fail js_fail("no random bytes for a scratch name") }
+    let dir = "${setup.tmp}/fcb-js-${std.enc.hex_str(rnd.view_of())}"
+    std.sys.Fs.create_dir_mode(dir, 448) catch { e => fail js_fail("cannot create a scratch directory: ${std.text.show(e)}") }
+    let budget = timeout_ms + wait_ms
+    let deadline = std.sys.Clock.now() + budget * 1_000_000
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = browser_args(setup.exe, dir)
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LANG=C.UTF-8", "HOME=$dir", "TMPDIR=$dir"])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) catch {
+        e => {
+            std.sys.Fs.remove_tree(dir) ?? ()
+            fail js_fail("cannot start the browser: ${std.text.show(e)}")
+        }
+    }
+    let l = Load { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), given: Map.new(), home: open_origin.clone() }
+    let result: Result<http.ClientResponse, JsError> = try drive(mut l, mut child, url, wait_ms, follow, deadline, setup.memory_mb, web, back)
+    // Ask it to leave, then make it.
+    let why = ""
+    if result is .Err(_) {
+        let gone = child.wait_within(200_000_000) catch { _ => .None }
+        if gone is .Some(_) {
+            let eb = std.bytes.Bytes.new()
+            let _ = child.read_stderr_within(mut eb, 100_000_000) catch { _ => 0 }
+            why = launch_problem(std.text.from_utf8_lossy(eb.view_of()), setup.exe)
+        }
+    }
+    child.close_stdin()
+    let _ = child.wait_within(1_500_000_000) catch { _ => .None }
+    child.abort()
+    std.sys.Fs.remove_tree(dir) ?? ()
+    match result {
+        .Ok(r) => r,
+        .Err(e) => if why.len() > 0 { fail js_fail(why) } else { fail e },
+    }
+}
+
+/// Chromium's dying words, put plainly.
+pub fn launch_problem(stderr: str, exe: str) -> str {
+    if stderr.contains("No usable sandbox") || stderr.contains("SUID sandbox") {
+        return "$exe cannot use its sandbox on this machine, and fcb does not run it without one. On Ubuntu 23.10 and newer it needs an AppArmor profile that allows user namespaces (see GUIDE.md)"
+    }
+    let line = one_line(stderr)
+    if line.len() == 0 { return "" }
+    "the browser stopped: ${clip(line, 300)}"
+}
+
+priv fn drive(mut l: Load, mut c: std.sys.IoChild, url: str, wait_ms: u64, follow: bool, deadline: u64, memory_mb: u64, jobs: std.sync.Channel<Ask>, back: std.sync.Channel<Answer>) -> http.ClientResponse
+    needs { std.sys.Clock, std.sys.Fs } fails { JsError } {
+    // A context of its own keeps storage in memory.
+    let ctx = field(l.call(mut c, "\"method\":\"Target.createBrowserContext\",\"params\":{\"disposeOnDetach\":true}", "", deadline)?, "browserContextId")
+    let _ = l.call(mut c, "\"method\":\"Browser.setDownloadBehavior\",\"params\":{\"behavior\":\"deny\",\"browserContextId\":${std.json.encode(ctx)}}", "", deadline)?
+    let target = field(l.call(mut c, "\"method\":\"Target.createTarget\",\"params\":{\"url\":\"about:blank\",\"browserContextId\":${std.json.encode(ctx)}}", "", deadline)?, "targetId")
+    let s = field(l.call(mut c, "\"method\":\"Target.attachToTarget\",\"params\":{\"flatten\":true,\"targetId\":${std.json.encode(target)}}", "", deadline)?, "sessionId")
+    if s.len() == 0 { fail js_fail("the browser gave no page") }
+    l.session = s.clone()
+    l.frame = target
+    let _ = l.call(mut c, "\"method\":\"Fetch.enable\",\"params\":{\"patterns\":[{\"urlPattern\":\"*\"}]}", s, deadline)?
+    let _ = l.call(mut c, "\"method\":\"Page.enable\"", s, deadline)?
+    // It could not connect anyway, but trying makes Chromium listen for mDNS on the local network.
+    let _ = l.call(mut c, "\"method\":\"Page.addScriptToEvaluateOnNewDocument\",\"params\":{\"source\":\"delete globalThis.RTCPeerConnection;delete globalThis.webkitRTCPeerConnection\"}", s, deadline)?
+    l.queue("\"method\":\"Page.navigate\",\"params\":{\"url\":${std.json.encode(url)}}", s)
+    let checked: u64 = std.sys.Clock.now()
+    loop {
+        while back.try_recv() is .Ok(r) { l.settle(r, follow) }
+        while l.next() is .Some(v) { l.event(v, follow) }
+        l.dispatch(jobs, deadline)
+        if l.error.len() > 0 { fail JsError { detail: l.error.clone(), browser: l.error.starts_with("javascript:") } }
+        if l.moved.len() > 0 {
+            let h = http.ClientHeaders.new()
+            h.append("Location", l.moved) catch { _ => fail JsError { detail: "bad redirect" } }
+            return http.ClientResponse { status: 302, headers: h, url: l.main_url.clone() }
+        }
+        if l.main is .Some(m) {
+            let st = m.status.to_u64()
+            let t = std.text.lower(m.header("Content-Type") ?? "")
+            // A redirect the caller wants to see, or something that is not a page to show.
+            if (st >= 300 && st < 400) || is_download(m) || l.turned_down || !(t.len() == 0 || t.contains("html")) { return m.clone() }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            if l.main is .None { fail JsError { detail: "timed out" } }
+            break
+        }
+        if l.loaded_at > 0 && l.main is .Some(_) {
+            let ready = l.loaded_at + wait_ms * 1_000_000
+            let still = l.inflight == 0 && l.waiting.len() == 0 && now >= l.quiet_at + JS_QUIET_NS
+            if now >= ready && (still || now >= ready + JS_SETTLE_NS) { break }
+        }
+        if now >= checked + 500_000_000 {
+            checked = now
+            if group_memory(c.pid()) > memory_mb * 1048576 { fail js_fail("the page used more than $memory_mb MB of memory; stopped") }
+        }
+        l.pump(mut c, if l.inflight > 0 { 5_000_000 } else { 50_000_000 })?
+    }
+    // Past the deadline a busy page still gets a moment to hand over what it has.
+    let last = std.num.max(deadline, std.sys.Clock.now()) + 2_000_000_000
+    let tree = l.call(mut c, "\"method\":\"Page.getFrameTree\"", s, last)?
+    let at = ""
+    if tree.get_view("frameTree") is .Some(ft) { if ft.get_view("frame") is .Some(f) { at = field(f, "url") } }
+    let doc = l.call(mut c, "\"method\":\"DOM.getDocument\",\"params\":{\"depth\":0}", s, last)?
+    let node: u64 = 0
+    if doc.get_view("root") is .Some(root) { if root.get_view("nodeId") is .Some(n) { node = n.as_u64() ?? 0 } }
+    let html = field(l.call(mut c, "\"method\":\"DOM.getOuterHTML\",\"params\":{\"nodeId\":$node}", s, last)?, "outerHTML")
+    let .Some(m) = l.main else { fail JsError { detail: "timed out" } }
+    let out = m.clone()
+    out.headers.set("Content-Type", "text/html; charset=utf-8") catch { _ => () }
+    out.body = std.bytes.of_str(html)
+    out.url = if at.starts_with("http://") || at.starts_with("https://") { at } else { l.main_url.clone() }
+    out
+}
+
+/// Chromium behind `Browser`. At most `places` callers have a browser or wait for one;
+/// the next is turned away.
+pub layer Chromium(setup: BrowserSetup, places: u64): Browser
+    needs { Web, PublicWeb, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let slots: std.sync.Semaphore = std.sync.Semaphore.new(JS_BROWSERS)
+    let queue: std.sync.Semaphore = std.sync.Semaphore.new(places)
+
+    fn available() -> bool { true }
+
+    fn render(url: str, timeout_ms: u64, js: JsOpts, follow: bool) -> http.ClientResponse fails { JsError } {
+        if setup.exe.len() == 0 { fail js_fail(setup.problem) }
+        let limit_ms = std.num.min(std.num.max(timeout_ms, 1), 600_000)
+        let wait = std.num.min(js.wait_ms, JS_MAX_WAIT_MS)
+        if !queue.try_acquire_one() { fail js_fail("too many pages are being rendered; try again") }
+        if !slots.acquire_timeout(1, std.time.Duration { ns: 60_000_000_000 }) {
+            queue.release(1)
+            fail js_fail("too many pages are being rendered; try again")
+        }
+        let jobs: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+        let back: std.sync.Channel<Answer> = std.sync.Channel.unbounded()
+        let got: Result<http.ClientResponse, JsError> = scope {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..JS_FETCHERS {
+                workers.push(fork {
+                    loop {
+                        let a = jobs.recv() catch { _ => break }
+                        let _ = back.try_send(answer_ask(a))
+                    }
+                })
+            }
+            let r: Result<http.ClientResponse, JsError> = try render_page(setup, url, limit_ms, wait, js.named, follow, jobs, back)
+            // Whatever is still being fetched is for a page nobody will look at again.
+            while jobs.try_recv() is .Ok(_) { }
+            jobs.close()
+            std.tasks.scope_token().cancel()
+            for w in move workers { std.tasks.Task.join_ok(move w) }
+            r
+        }
+        jobs.release()
+        back.release()
+        slots.release(1)
+        queue.release(1)
+        got?
+    }
+}

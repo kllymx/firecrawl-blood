@@ -1,0 +1,98 @@
+namespace fcb
+
+priv const MINI_PDF: str = "255044462d312e340a312030206f626a0a3c3c202f54797065202f436174616c6f67202f5061676573203220302052203e3e0a656e646f626a0a322030206f626a0a3c3c202f54797065202f5061676573202f4b696473205b33203020522035203020525d202f436f756e742032203e3e0a656e646f626a0a332030206f626a0a3c3c202f54797065202f50616765202f506172656e74203220302052202f4d65646961426f78205b30203020353935203834325d202f436f6e74656e7473203420302052202f5265736f7572636573203c3c202f466f6e74203c3c202f4631203720302052203e3e203e3e203e3e0a656e646f626a0a342030206f626a0a3c3c202f4c656e67746820333030203e3e0a73747265616d0a4254202f463120313220546620373220373630205464202845786368616e67652070726f6772616d6d652920546a2045540a4254202f4631203130205466203732203730302054642028436974792920546a2045540a4254202f463120313020546620323530203730302054642028506c616365732920546a2045540a4254202f4631203130205466203335302037303020546420284c616e67756167652920546a2045540a4254202f4631203130205466203732203638352054642028416e7477657270656e205c2842656c6769756d5c292920546a2045540a4254202f463120313020546620323530203638352054642028322920546a2045540a4254202f4631203130205466203335302036383520546420284232204672616e5c3334376169732920546a2045540a656e6473747265616d0a656e646f626a0a352030206f626a0a3c3c202f54797065202f50616765202f506172656e74203220302052202f4d65646961426f78205b30203020353935203834325d202f436f6e74656e7473203620302052202f5265736f7572636573203c3c202f466f6e74203c3c202f4631203720302052203e3e203e3e203e3e0a656e646f626a0a362030206f626a0a3c3c202f4c656e677468203433203e3e0a73747265616d0a4254202f46312031322054662037322037363020546420285365636f6e6420706167652920546a2045540a656e6473747265616d0a656e646f626a0a372030206f626a0a3c3c202f54797065202f466f6e74202f53756274797065202f5479706531202f42617365466f6e74202f48656c766574696361202f456e636f64696e67202f57696e416e7369456e636f64696e67203e3e0a656e646f626a0a787265660a3020380a303030303030303030302036353533352066200a30303030303030303039203030303030206e200a30303030303030303538203030303030206e200a30303030303030313231203030303030206e200a30303030303030323437203030303030206e200a30303030303030353937203030303030206e200a30303030303030373233203030303030206e200a30303030303030383135203030303030206e200a747261696c65720a3c3c202f53697a652038202f526f6f74203120302052203e3e0a7374617274787265660a3931320a2525454f460a"
+
+priv fn mini() -> Vec<u8> { std.enc.hex_decode_vec(MINI_PDF) catch { _ => [] } }
+
+priv fn pdf_headers() -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    h.append("Content-Type", "application/pdf") catch { _ => () }
+    h
+}
+
+priv fn pdf_site() -> http.ClientStubConfig {
+    http.ClientStubConfig {
+        routes: [
+            page_route("/robots.txt", ""),
+            page_route("/", "<main><p>Home</p><a href=\"/plan.pdf\">Plan</a><a href=\"/mislabelled\">x</a></main>"),
+            http.StubRoute { matcher: .Exact { path: "/plan.pdf" }, reply: .Ok { status: 200, headers: pdf_headers(), body: mini() } },
+            http.StubRoute { matcher: .Exact { path: "/mislabelled" }, reply: .Ok { status: 200, body: mini() } },
+        ],
+        default_reply: .Some(.Ok { status: 404 }),
+    }
+}
+
+test "PDFs are told apart by content type or by their magic bytes" {
+    assert looks_pdf("application/pdf", b"")
+    assert looks_pdf("Application/PDF; charset=binary", b"")
+    assert looks_pdf("application/octet-stream", b"%PDF-1.7\n")
+    assert !looks_pdf("text/html", b"<html>")
+}
+
+test "a PDF's title is its file name" {
+    assert pdf_title("https://e.com/files/Annual_report-2026%20Caf%C3%A9.pdf") == "Annual report 2026 Café"
+    assert pdf_title("https://e.com/") == ""
+}
+
+test "pdftotext -layout keeps table columns, and pages are separated" {
+    provide { std.sys.Host } {
+        let setup = pdf_setup()
+        assert setup.exe.len() > 0
+        let t = pdf_to_text(setup.exe, 60, 1048576, mini()) catch { _ => PdfText { text: "", pages: 0 } }
+        assert t.pages == 2
+        assert t.text.contains("Exchange programme")
+        assert t.text.contains("City                  Places   Language")
+        assert t.text.contains("Antwerpen (Belgium)   2        B2 Français")
+        assert t.text.contains("\n\n---\n\nSecond page")
+    }
+}
+
+test "files that are not readable PDFs are refused with a reason" {
+    provide { std.sys.Host } {
+        let setup = pdf_setup()
+        assert (try pdf_to_text(setup.exe, 60, 1048576, b"")).is_err()
+        assert (try pdf_to_text(setup.exe, 60, 1048576, b"%PDF-1.4 this is not a pdf at all")).is_err()
+        assert (try pdf_to_text(setup.exe, 60, 1048576, mini()[0..120])).is_err()
+        assert (try pdf_to_text("/nonexistent/pdftotext", 60, 1048576, mini())).is_err()
+    }
+}
+
+test "scrape returns a PDF as text, with a title" {
+    provide { NoBrowser, std.sys.Host } {
+        let setup = pdf_setup()
+        provide { http.Client.Stub(pdf_site()), Direct, Poppler(setup.exe, setup.problem, 60, 1048576) } {
+            let s = scrape_url("https://e.com/plan.pdf", true, 5000, CloudCfg { on: false }, JsOpts {})
+            assert s.ok
+            assert s.source == "local"
+            assert s.markdown.contains("Antwerpen (Belgium)")
+            assert s.title == "plan"
+            assert s.data_json.contains("\"contentType\":\"application/pdf\"")
+            // the magic bytes are enough when the server labels it wrongly
+            let s2 = scrape_url("https://e.com/mislabelled", true, 5000, CloudCfg { on: false }, JsOpts {})
+            assert s2.ok && s2.markdown.contains("Language")
+        }
+    }
+}
+
+test "scrape says why when PDFs are off" {
+    provide { NoBrowser, http.Client.Stub(pdf_site()), Direct, PdfOff("pdftotext is not installed") } {
+        let s = scrape_url("https://e.com/plan.pdf", true, 5000, CloudCfg { on: false }, JsOpts {})
+        assert !s.ok
+        assert s.error.contains("pdftotext is not installed")
+    }
+}
+
+test "crawl turns linked PDFs into pages, unless asked not to" {
+    provide { NoBrowser, std.sys.Host } {
+        let setup = pdf_setup()
+        provide { http.Client.Stub(pdf_site()), Direct, Poppler(setup.exe, setup.problem, 60, 1048576), std.tasks.PoolTasks } {
+            let r = crawl_site("https://e.com/", CrawlOpts { concurrency: 2 })
+            assert r.pages.len() == 3
+            let found = false
+            for p in r.pages { if p.url == "https://e.com/plan.pdf" && p.markdown.contains("Places") { found = true } }
+            assert found
+            let r2 = crawl_site("https://e.com/", CrawlOpts { concurrency: 2, pdf: false })
+            assert r2.pages.len() == 2
+        }
+    }
+}
