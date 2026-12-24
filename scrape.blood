@@ -58,15 +58,28 @@ pub fn page_of(body: str, ctype: str, url: str, main_only: bool, want_links: boo
     convert(body, url, main_only, want_links)
 }
 
+/// What asking for a page gave: a response, or why there is none.
+pub struct Got {
+    pub response: http.ClientResponse
+    pub error: str = ""
+}
+
+/// Gets `url`. `follow: false` hands a redirect back.
+pub fn get_page(url: str, timeout_ms: u64, follow: bool) -> Got needs { Web } {
+    let none = http.ClientResponse { status: 0 }
+    let r = Web.send(request(url, timeout_ms), follow) catch { e => return Got { response: none, error: std.text.show(e) } }
+    Got { response: r }
+}
+
 /// Scrapes `url` here, and through Firecrawl cloud when this machine was refused and `cloud` is on.
 pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -> Scraped needs { Web, Pdf } {
-    let local_err = ""
-    let r = fetch(url, timeout_ms) catch {
-        e => {
-            local_err = std.text.show(e)
-            http.ClientResponse { status: 0 }
-        }
-    }
+    scrape_got(url, get_page(url, timeout_ms, true), main_only, cloud)
+}
+
+/// The rest of a scrape, for a page already asked for.
+pub fn scrape_got(url: str, got: Got, main_only: bool, cloud: CloudCfg) -> Scraped needs { Web, Pdf } {
+    let local_err = got.error.clone()
+    let r = got.response.clone()
     if local_err.len() == 0 {
         // The PDF test and the converter both want the bytes the server meant, not their gzip.
         if plain_body(r, MAX_BODY * 2) is .Some(b) { r = with_plain_body(r, b) } else { local_err = "the compressed body is damaged or too large" }
