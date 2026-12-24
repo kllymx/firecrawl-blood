@@ -1,0 +1,350 @@
+/// TLS 1.2 client, the fallback for servers that do not speak TLS 1.3 (RFC 5246).
+///
+/// Everything cryptographic comes from Blood's `std.crypto` and `pkg/tls` (HMAC, SHA-2, AES-GCM,
+/// ChaCha20-Poly1305, X25519, P-256/P-384 ECDH, RSA and ECDSA signature checks, X.509 path
+/// validation): this file only adds the TLS 1.2 messages, the PRF and the record layer.
+///
+/// What it does:
+///   - ECDHE key exchange only (X25519, P-256, P-384), with an RSA or ECDSA server certificate.
+///   - AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 (RFC 5289, RFC 7905). No CBC, no RC4, no
+///     static-RSA key exchange, no SHA-1, no compression.
+///   - extended_master_secret (RFC 7627) is required, and so is secure renegotiation (RFC 5746).
+///   - The ServerKeyExchange signature is checked against the leaf key, the chain against the
+///     trust roots, the name against the certificate's subjectAltName, and the validity dates.
+///   - A ServerHello.random that carries the TLS 1.3 downgrade sentinel (RFC 8446 §4.1.3) aborts.
+///   - No session resumption, no client certificates, no renegotiation, no ALPN (HTTP/1.1 only).
+///
+/// Nothing here ever skips a certificate check.
+namespace fcb
+
+@derive(Eq, Show, Copy)
+pub enum Tls12Kind { Io, Timeout, Protocol, Alert, Cert, Downgrade, Unsupported, Closed }
+
+pub struct Tls12Error {
+    pub kind: Tls12Kind
+    pub detail: str
+}
+
+pub fn Tls12Error.show(e: Tls12Error) -> str {
+    "tls1.2: ${e.detail}"
+}
+
+/// `v` in hexadecimal, for messages.
+priv fn hex16(v: u16) -> str { std.enc.hex_str([(v >> 8).to_u8(), (v & 255).to_u8()]) }
+
+priv fn e12(kind: Tls12Kind, detail: str) -> Tls12Error {
+    Tls12Error { kind, detail: detail.clone() }
+}
+
+/// What a TLS 1.2 cipher suite is made of.
+@derive(Copy)
+pub struct Suite12 {
+    pub code: u16
+    pub ecdsa: bool
+    pub chacha: bool
+    pub key_len: u64
+    pub hash: tls.HashAlg
+}
+
+pub fn suite12(code: u16) -> Option<Suite12> {
+    match code {
+        0xc02b => .Some(Suite12 { code, ecdsa: true, chacha: false, key_len: 16, hash: tls.HashAlg.Sha256 }),
+        0xc02c => .Some(Suite12 { code, ecdsa: true, chacha: false, key_len: 32, hash: tls.HashAlg.Sha384 }),
+        0xc02f => .Some(Suite12 { code, ecdsa: false, chacha: false, key_len: 16, hash: tls.HashAlg.Sha256 }),
+        0xc030 => .Some(Suite12 { code, ecdsa: false, chacha: false, key_len: 32, hash: tls.HashAlg.Sha384 }),
+        0xcca8 => .Some(Suite12 { code, ecdsa: false, chacha: true, key_len: 32, hash: tls.HashAlg.Sha256 }),
+        0xcca9 => .Some(Suite12 { code, ecdsa: true, chacha: true, key_len: 32, hash: tls.HashAlg.Sha256 }),
+        _ => .None,
+    }
+}
+
+/// The suites offered, most preferred first.
+priv const SUITES_OFFERED: [u16; 6] = [0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8]
+
+// ---------------------------------------------------------------- PRF and key schedule
+
+/// The TLS 1.2 PRF (RFC 5246 §5): P_hash(secret, label + seed), `out.len` bytes.
+pub fn tls12_prf(alg: tls.HashAlg, secret: [u8], label: str, seed: [u8], mut out: [u8]) {
+    let hl = alg.len()
+    let ls = std.bytes.Bytes.new()
+    ls.push_str(label)
+    ls.push_bytes(seed)
+    let a: [u8; 64] = [0; 64]
+    tls.hmac_into(alg, secret, ls.view_of(), mut a[0..hl])
+    let off: u64 = 0
+    while off < out.len {
+        let inp = std.bytes.Bytes.new()
+        inp.push_bytes(a[0..hl])
+        inp.push_bytes(ls.view_of())
+        let blk: [u8; 64] = [0; 64]
+        tls.hmac_into(alg, secret, inp.view_of(), mut blk[0..hl])
+        let n = std.num.min(hl, out.len - off)
+        let _ = std.slice.copy_bytes(mut out[off..(off + n)], blk[0..n])
+        off += n
+        let na: [u8; 64] = [0; 64]
+        tls.hmac_into(alg, secret, a[0..hl], mut na[0..hl])
+        let _ = std.slice.copy_bytes(mut a[0..hl], na[0..hl])
+    }
+}
+
+/// Keys of one connection, as the key block (RFC 5246 §6.3) cuts them.
+pub struct Keys12 {
+    pub ckey: [u8; 32]
+    pub skey: [u8; 32]
+    pub civ: [u8; 12]
+    pub siv: [u8; 12]
+}
+
+/// Cuts the key block: for AES-GCM the IVs are the 4-byte implicit salts, for ChaCha the full
+/// 12-byte IVs (RFC 7905 §2).
+pub fn tls12_keys(s: Suite12, master: [u8], server_random: [u8], client_random: [u8]) -> Keys12 {
+    let seed = std.bytes.Bytes.new()
+    seed.push_bytes(server_random)
+    seed.push_bytes(client_random)
+    let iv_len: u64 = if s.chacha { 12 } else { 4 }
+    let total = 2 * s.key_len + 2 * iv_len
+    let block: [u8; 128] = [0; 128]
+    tls12_prf(s.hash, master, "key expansion", seed.view_of(), mut block[0..total])
+    let k = Keys12 { ckey: [0; 32], skey: [0; 32], civ: [0; 12], siv: [0; 12] }
+    let p: u64 = 0
+    let _ = std.slice.copy_bytes(mut k.ckey[0..s.key_len], block[p..(p + s.key_len)])
+    p += s.key_len
+    let _ = std.slice.copy_bytes(mut k.skey[0..s.key_len], block[p..(p + s.key_len)])
+    p += s.key_len
+    let _ = std.slice.copy_bytes(mut k.civ[0..iv_len], block[p..(p + iv_len)])
+    p += iv_len
+    let _ = std.slice.copy_bytes(mut k.siv[0..iv_len], block[p..(p + iv_len)])
+    std.mem.volatile_zero(mut block)
+    k
+}
+
+// ---------------------------------------------------------------- record protection
+
+priv fn aad12(seq: u64, typ: u8, plain_len: u64) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    a.push_u64_be(seq)
+    a.push_byte(typ)
+    a.push_u16_be(0x0303)
+    a.push_u16_be(plain_len.to_u16())
+    a
+}
+
+priv fn nonce12(s: Suite12, iv: [u8; 12], seq: u64, explicit: [u8]) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    if s.chacha {
+        let _ = std.slice.copy_bytes(mut n[0..12], iv[0..12])
+        for i in 0..8 { n[4 + i] = n[4 + i] ^ ((seq >> (8 * (7 - i))) & 255).to_u8() }
+    } else {
+        let _ = std.slice.copy_bytes(mut n[0..4], iv[0..4])
+        let _ = std.slice.copy_bytes(mut n[4..12], explicit[0..8])
+    }
+    n
+}
+
+priv fn seq_bytes(seq: u64) -> [u8; 8] {
+    let b: [u8; 8] = [0; 8]
+    for i in 0..8 { b[i] = ((seq >> (8 * (7 - i))) & 255).to_u8() }
+    b
+}
+
+/// Seals one record fragment: the bytes that follow the 5-byte header.
+pub fn record12_seal(s: Suite12, key: [u8; 32], iv: [u8; 12], seq: u64, typ: u8, plain: [u8]) -> Vec<u8> {
+    let ex = seq_bytes(seq)
+    let nonce = nonce12(s, iv, seq, ex)
+    let aad = aad12(seq, typ, plain.len)
+    let out = std.bytes.Bytes.new()
+    if !s.chacha { out.push_bytes(ex) }
+    if s.chacha {
+        std.crypto.chacha20_poly1305_seal(key, nonce, aad.view_of(), plain, mut out) catch { _ => return [] }
+    } else {
+        std.crypto.aes_gcm_seal(key[0..s.key_len], nonce, aad.view_of(), plain, mut out) catch { _ => return [] }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Opens one record fragment. `None` for a bad tag or a malformed fragment.
+pub fn record12_open(s: Suite12, key: [u8; 32], iv: [u8; 12], seq: u64, typ: u8, frag: [u8]) -> Option<Vec<u8>> {
+    let ex_len: u64 = if s.chacha { 0 } else { 8 }
+    if frag.len < ex_len + 16 { return .None }
+    let plain_len = frag.len - ex_len - 16
+    let nonce = nonce12(s, iv, seq, frag[0..ex_len])
+    let aad = aad12(seq, typ, plain_len)
+    let out = std.bytes.Bytes.new()
+    if s.chacha {
+        std.crypto.chacha20_poly1305_open(key, nonce, aad.view_of(), frag[ex_len..frag.len], mut out) catch { _ => return .None }
+    } else {
+        std.crypto.aes_gcm_open(key[0..s.key_len], nonce, aad.view_of(), frag[ex_len..frag.len], mut out) catch { _ => return .None }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+// ---------------------------------------------------------------- messages
+
+/// The signature schemes offered and accepted for ServerKeyExchange.
+priv const SIGS_OFFERED: [u16; 8] = [0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0403, 0x0503]
+
+priv fn sig_alg_of(code: u16) -> Option<tls.SigAlg> {
+    match code {
+        0x0401 => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha256 }),
+        0x0501 => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha384 }),
+        0x0601 => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha512 }),
+        0x0804 => .Some(tls.SigAlg.RsaPss { hash: tls.HashAlg.Sha256 }),
+        0x0805 => .Some(tls.SigAlg.RsaPss { hash: tls.HashAlg.Sha384 }),
+        0x0806 => .Some(tls.SigAlg.RsaPss { hash: tls.HashAlg.Sha512 }),
+        0x0403 => .Some(tls.SigAlg.Ecdsa { hash: tls.HashAlg.Sha256 }),
+        0x0503 => .Some(tls.SigAlg.Ecdsa { hash: tls.HashAlg.Sha384 }),
+        _ => .None,
+    }
+}
+
+priv fn push_hs(typ: u8, body: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(typ)
+    out.push_u24_be(body.len.to_u32())
+    out.push_bytes(body)
+}
+
+priv fn push_ext(code: u16, body: [u8], mut out: std.bytes.Bytes) {
+    out.push_u16_be(code)
+    out.push_u16_be(body.len.to_u16())
+    out.push_bytes(body)
+}
+
+/// The ClientHello handshake message, header included (RFC 5246 §7.4.1.2).
+pub fn client_hello12(random: [u8; 32], host: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0x0303)
+    b.push_bytes(random)
+    b.push_byte(0)                                   // no session id: no resumption
+    b.push_u16_be((SUITES_OFFERED.len * 2 + 2).to_u16())
+    for c in SUITES_OFFERED { b.push_u16_be(c) }
+    b.push_u16_be(0x5600)                            // TLS_FALLBACK_SCSV (RFC 7507): this is a second try
+    b.push_byte(1)
+    b.push_byte(0)                                   // compression: null only
+    let ex = std.bytes.Bytes.new()
+    // server_name is for names, without a final dot (RFC 6066 §3); an address goes without it.
+    if http.parse_ip(host) is .None {
+        let name = if host.ends_with(".") { host[..(host.len() - 1)].clone() } else { host.clone() }
+        let sni = std.bytes.Bytes.new()
+        sni.push_u16_be((name.len() + 3).to_u16())
+        sni.push_byte(0)
+        sni.push_u16_be(name.len().to_u16())
+        sni.push_str(name)
+        push_ext(0x0000, sni.view_of(), mut ex)
+    }
+    push_ext(0x000a, b"\x00\x06\x00\x1d\x00\x17\x00\x18", mut ex)   // x25519, secp256r1, secp384r1
+    push_ext(0x000b, b"\x01\x00", mut ex)                           // uncompressed points
+    let sg = std.bytes.Bytes.new()
+    sg.push_u16_be((SIGS_OFFERED.len * 2).to_u16())
+    for c in SIGS_OFFERED { sg.push_u16_be(c) }
+    push_ext(0x000d, sg.view_of(), mut ex)
+    push_ext(0x0017, b"", mut ex)                                   // extended_master_secret
+    push_ext(0xff01, b"\x00", mut ex)                               // renegotiation_info, empty
+    b.push_u16_be(ex.len().to_u16())
+    b.push_bytes(ex.view_of())
+    let out = std.bytes.Bytes.new()
+    push_hs(1, b.view_of(), mut out)
+    out
+}
+
+pub struct ServerHello12 {
+    pub random: [u8; 32]
+    pub suite: Suite12
+    /// Whether the server agreed to extended_master_secret (RFC 7627).
+    pub ems: bool
+}
+
+/// RFC 8446 §4.1.3: a TLS 1.3 server that negotiates 1.2 ends its random with `DOWNGRD\x01`.
+pub fn downgrade_marked(random: [u8; 32]) -> bool {
+    let tail = random[24..32]
+    tail == b"DOWNGRD\x01" || tail == b"DOWNGRD\x00"
+}
+
+/// Parses a ServerHello body (without the 4-byte handshake header).
+pub fn parse_server_hello12(body: [u8]) -> ServerHello12 fails { Tls12Error } {
+    let r = std.bytes.Reader.new(body)
+    let ver = r.u16_be() ?? fail e12(.Protocol, "short ServerHello")
+    if ver != 0x0303 { fail e12(.Protocol, "server chose version 0x${hex16(ver)}, not TLS 1.2") }
+    let rnd = r.take(32) ?? fail e12(.Protocol, "short ServerHello")
+    let random: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut random[0..32], rnd)
+    let sid_len = r.u8() ?? fail e12(.Protocol, "short ServerHello")
+    if sid_len > 32 { fail e12(.Protocol, "bad session id length") }
+    let _ = r.take(sid_len.to_u64()) ?? fail e12(.Protocol, "short ServerHello")
+    let code = r.u16_be() ?? fail e12(.Protocol, "short ServerHello")
+    let comp = r.u8() ?? fail e12(.Protocol, "short ServerHello")
+    if comp != 0 { fail e12(.Protocol, "server selected compression") }
+    let suite = suite12(code) ?? fail e12(.Protocol, "server selected a suite that was not offered")
+    // Our hello carries renegotiation_info, which must be echoed; extended_master_secret is reported to the caller.
+    let have_ems = false
+    let have_reneg = false
+    if r.remaining() > 0 {
+        let elen = r.u16_be() ?? fail e12(.Protocol, "short ServerHello")
+        if r.remaining() != elen.to_u64() { fail e12(.Protocol, "bad ServerHello extensions length") }
+        let eb = r.take(elen.to_u64()) ?? fail e12(.Protocol, "short ServerHello extensions")
+        let er = std.bytes.Reader.new(eb)
+        while er.remaining() > 0 {
+            let code = er.u16_be() ?? fail e12(.Protocol, "bad extension")
+            let l = er.u16_be() ?? fail e12(.Protocol, "bad extension")
+            let body = er.take(l.to_u64()) ?? fail e12(.Protocol, "bad extension length")
+            if (code == 0x0017 && have_ems) || (code == 0xff01 && have_reneg) { fail e12(.Protocol, "repeated extension") }
+            if code == 0x0017 {
+                if body.len != 0 { fail e12(.Protocol, "bad extended_master_secret") }
+                have_ems = true
+            } else if code == 0xff01 {
+                if body.len != 1 || body[0] != 0 { fail e12(.Protocol, "renegotiation_info not empty on a first handshake") }
+                have_reneg = true
+            } else if code == 0x000b {
+                // ec_point_formats: harmless
+            } else if code == 0x0000 {
+                if body.len != 0 { fail e12(.Protocol, "bad server_name acknowledgement") }
+            } else {
+                fail e12(.Protocol, "server sent an extension that was not offered (0x${hex16(code)})")
+            }
+        }
+    }
+    if !have_reneg { fail e12(.Unsupported, "server does not support secure renegotiation (RFC 5746); refusing") }
+    ServerHello12 { random, suite, ems: have_ems }
+}
+
+pub struct Ske12 {
+    pub group: u16
+    pub point: Vec<u8>
+    pub scheme: u16
+    pub signed_params: Vec<u8>   // curve_type .. point, the part the signature covers
+    pub signature: Vec<u8>
+}
+
+/// Parses a ServerKeyExchange body for an ECDHE suite (RFC 8422 §5.4).
+pub fn parse_ske12(body: [u8]) -> Ske12 fails { Tls12Error } {
+    let r = std.bytes.Reader.new(body)
+    let ct = r.u8() ?? fail e12(.Protocol, "short ServerKeyExchange")
+    if ct != 3 { fail e12(.Unsupported, "ServerKeyExchange is not a named curve") }
+    let group = r.u16_be() ?? fail e12(.Protocol, "short ServerKeyExchange")
+    let pl = r.u8() ?? fail e12(.Protocol, "short ServerKeyExchange")
+    let pt: Vec<u8> = (r.take(pl.to_u64()) ?? fail e12(.Protocol, "short ServerKeyExchange point")).to_vec()
+    let signed_len = 4 + pl.to_u64()
+    let scheme = r.u16_be() ?? fail e12(.Protocol, "short ServerKeyExchange")
+    let sl = r.u16_be() ?? fail e12(.Protocol, "short ServerKeyExchange")
+    if r.remaining() != sl.to_u64() { fail e12(.Protocol, "bad ServerKeyExchange length") }
+    let sig: Vec<u8> = (r.take(sl.to_u64()) ?? fail e12(.Protocol, "short ServerKeyExchange signature")).to_vec()
+    Ske12 { group, point: pt, scheme, signed_params: body[0..signed_len].to_vec(), signature: sig }
+}
+
+/// Checks the ServerKeyExchange signature under the leaf key (RFC 5246 §7.4.3). `key_src` is the
+/// leaf certificate's DER, which the key's ranges point into.
+pub fn verify_ske12(s: Suite12, ske: Ske12, client_random: [u8], server_random: [u8], key: tls.PublicKey, key_src: [u8]) fails { Tls12Error } {
+    let sent = false
+    for c in SIGS_OFFERED { if c == ske.scheme { sent = true } }
+    if !sent { fail e12(.Protocol, "server signed with a scheme that was not offered (0x${hex16(ske.scheme)})") }
+    let alg = sig_alg_of(ske.scheme) ?? fail e12(.Protocol, "unknown signature scheme")
+    // The suite names the kind of key: ECDHE_ECDSA needs an EC key, ECDHE_RSA an RSA key.
+    let is_ec = match alg { tls.SigAlg.Ecdsa { .. } => true, _ => false }
+    if is_ec != s.ecdsa { fail e12(.Protocol, "signature scheme does not match the cipher suite") }
+    let msg = std.bytes.Bytes.new()
+    msg.push_bytes(client_random)
+    msg.push_bytes(server_random)
+    msg.push_bytes(ske.signed_params.view_of())
+    tls.verify_signature(alg, key, key_src, msg.view_of(), ske.signature.view_of()) catch {
+        _ => fail e12(.Cert, "ServerKeyExchange signature does not verify")
+    }
+}
