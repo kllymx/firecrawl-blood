@@ -289,7 +289,7 @@ pub fn map_site(start: str, limit: u64, search: str) -> Vec<str> needs { Web } {
     out
 }
 
-priv fn skipped_extension(path: str) -> bool {
+priv fn skipped_extension(path: str, pdf: bool) -> bool {
     let p = std.text.lower(path)
     let slash = p.rfind("/") ?? 0
     let dot = p.rfind(".") ?? 0
@@ -301,7 +301,7 @@ priv fn skipped_extension(path: str) -> bool {
         || ext == "m4a" || ext == "mov" || ext == "avi" || ext == "webm" || ext == "wav" || ext == "ogg" || ext == "zip"
         || ext == "gz" || ext == "tar" || ext == "tgz" || ext == "bz2" || ext == "7z" || ext == "rar" || ext == "dmg"
         || ext == "exe" || ext == "msi" || ext == "pkg" || ext == "deb" || ext == "rpm" || ext == "apk" || ext == "iso"
-        || ext == "bin" || ext == "pdf" || ext == "doc" || ext == "docx" || ext == "xls" || ext == "xlsx" || ext == "ppt"
+        || ext == "bin" || (ext == "pdf" && !pdf) || ext == "doc" || ext == "docx" || ext == "xls" || ext == "xlsx" || ext == "ppt"
         || ext == "pptx" || ext == "csv" || ext == "epub"
 }
 
@@ -321,6 +321,8 @@ pub struct CrawlOpts {
     pub concurrency: u64 = 8
     pub ignore_robots: bool = false
     pub main_only: bool = true
+    /// Turn PDFs found on the way into text pages (needs pdftotext).
+    pub pdf: bool = true
     /// Fill `CrawlPage.json` (the API document) instead of `CrawlPage.markdown`.
     pub want_json: bool = false
 }
@@ -339,11 +341,11 @@ pub struct CrawlOutcome {
     pub robots_blocked: Vec<str> = []
 }
 
-priv fn in_scope(u: str, seed_host: str, seed_path: str, prefix: str, entire: bool) -> bool {
+priv fn in_scope(u: str, seed_host: str, seed_path: str, prefix: str, entire: bool, pdf: bool) -> bool {
     if !(u.starts_with("http://") || u.starts_with("https://")) { return false }
     if host_key(u) != seed_host { return false }
     let path = url_path(u)
-    if skipped_extension(path) { return false }
+    if skipped_extension(path, pdf) { return false }
     if entire { return true }
     path == seed_path || path.starts_with(prefix) || "$path/" == prefix
 }
@@ -388,7 +390,7 @@ priv struct Visit {
     error: str = ""
 }
 
-priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web } {
+priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web, Pdf } {
     let u = job.url.clone()
     let r = Web.send(request(u, 30_000), false) catch { e => return Visit { error: "$u: ${std.text.show(e)}" } }
     let status = r.status.to_u64()
@@ -400,6 +402,21 @@ priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web } {
     if plain_body(r, MAX_BODY * 2) is .Some(b) { r = with_plain_body(r, b) } else { return Visit { error: "$u: the compressed body is damaged or too large" } }
     let ctype = r.header("Content-Type") ?? ""
     let lc = std.text.lower(ctype)
+    if o.pdf && looks_pdf(ctype, r.bytes()) {
+        let t = try { Pdf.to_text(r.bytes())? } catch { PdfError { detail } => return Visit { error: "$u: $detail" } }
+        let title = pdf_title(u)
+        let out = CrawlPage { url: u.clone(), title: title.clone() }
+        if o.want_json {
+            let d = Doc {
+                markdown: t.text.clone(),
+                metadata: Meta { title, description: "", sourceURL: u.clone(), url: u.clone(), statusCode: status, contentType: ctype },
+            }
+            out.json = std.json.encode(d)
+        } else {
+            out.markdown = t.text.clone()
+        }
+        return Visit { page: .Some(out) }
+    }
     if !(lc.len() == 0 || lc.contains("html") || lc.contains("text/")) { return Visit { error: "$u: $ctype skipped" } }
     let page = page_of(body_text(r), lc, u, o.main_only, job.depth < o.max_depth)
     let out = CrawlPage { url: u.clone(), title: page.title.clone() }
@@ -420,7 +437,7 @@ priv fn sift(links: Vec<str>, s: Site) -> (Vec<str>, Vec<str>) {
     let keep: Vec<str> = []
     let blocked: Vec<str> = []
     for l in links {
-        if !in_scope(l, s.host, s.path, s.prefix, s.o.entire_domain) { continue }
+        if !in_scope(l, s.host, s.path, s.prefix, s.o.entire_domain, s.o.pdf) { continue }
         let k = canonical(l)
         if k.len() == 0 { continue }
         // The link as written, and as it will be asked for, without its final slash.
@@ -440,7 +457,7 @@ priv fn dispatch(mut f: Frontier, ch: std.sync.Channel<u64>, limit: u64) {
     if f.active == 0 { ch.close() }
 }
 
-priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web } {
+priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web, Pdf } {
     loop {
         let i = ch.recv() catch { _ => break }
         let job = m.with { mut f => f.jobs[i].clone() }
@@ -455,7 +472,7 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
         }
         let (keep, blocked) = sift(fresh, s)
         if v.redirect.len() > 0 && job.hops >= HOPS_MAX { v = Visit { error: "${job.url}: more than $HOPS_MAX redirects" } }
-        let hop_ok = v.redirect.len() > 0 && in_scope(v.redirect, s.host, s.path, s.prefix, s.o.entire_domain)
+        let hop_ok = v.redirect.len() > 0 && in_scope(v.redirect, s.host, s.path, s.prefix, s.o.entire_domain, s.o.pdf)
         m.with { mut f =>
             f.active -= 1
             if v.error.len() > 0 { f.errors.push(v.error.clone()) }
@@ -480,7 +497,7 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
 
 /// Crawls from `start` with `o.concurrency` workers. Each one fetches a page, converts it on its
 /// own thread and queues the links it finds. Pages come back in the order they were queued.
-pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, std.tasks.Tasks } {
+pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, Pdf, std.tasks.Tasks } {
     let seed = std.url.parse(start) catch { std.Malformed { .. } => return CrawlOutcome { errors: ["bad url $start"] } }
     let origin = seed.origin()
     let robots = if o.ignore_robots { Robots {} } else { load_robots(origin) }

@@ -59,7 +59,7 @@ priv fn site() -> http.ClientStubConfig {
 }
 
 test "crawl visits each page once, in order, and keeps out of what robots.txt forbids" {
-    provide { http.Client.Stub(site()), Direct, std.tasks.PoolTasks } {
+    provide { std.sys.Host, http.Client.Stub(site()), Direct, PdfOff("PDF off in tests"), std.tasks.PoolTasks } {
         let r = crawl_site("https://e.com/", CrawlOpts { concurrency: 4 })
         assert r.pages.len() == 4
         assert r.pages[0].url == "https://e.com/"
@@ -70,7 +70,7 @@ test "crawl visits each page once, in order, and keeps out of what robots.txt fo
 }
 
 test "crawl stops at the limit, and a failed page gives its place back" {
-    provide { http.Client.Stub(site()), Direct, std.tasks.PoolTasks } {
+    provide { std.sys.Host, http.Client.Stub(site()), Direct, PdfOff("PDF off in tests"), std.tasks.PoolTasks } {
         assert crawl_site("https://e.com/", CrawlOpts { limit: 2, concurrency: 8 }).pages.len() == 2
         assert crawl_site("https://e.com/", CrawlOpts { limit: 4, concurrency: 8 }).pages.len() == 4
         assert crawl_site("https://e.com/", CrawlOpts { max_depth: 0, concurrency: 8 }).pages.len() == 1
