@@ -1,0 +1,47 @@
+/// Extra certificate authorities, added to the ones the system (or macOS build) already trusts.
+/// They never replace them: an incomplete chain from a server (an intermediate it forgot to send)
+/// is the use case, so the extra file may hold intermediates as well as roots.
+namespace fcb
+
+pub struct CaError { pub detail: str }
+
+/// Reads and checks PEM bundles: each file must hold at least one certificate `pkg/tls` accepts.
+pub fn load_extra_ca(paths: Vec<str>) -> std.bytes.Bytes needs { std.sys.Fs } fails { CaError } {
+    let all = std.bytes.Bytes.new()
+    for p in paths {
+        let raw = std.sys.Fs.read(p) catch { e => fail CaError { detail: "cannot read CA file $p: ${std.text.show(e)}" } }
+        let store = tls.TrustStore.from_pem(raw.view_of()) catch { _ => fail CaError { detail: "CA file $p is not a valid PEM certificate bundle" } }
+        if store.len() == 0 { fail CaError { detail: "CA file $p holds no usable certificate" } }
+        all.push_bytes(raw.view_of())
+        all.push_str("\n")
+    }
+    all
+}
+
+/// Splits the `FCB_CA_FILE` list (separated by `:`).
+pub fn split_ca_list(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in v.split(":") {
+        let t = part.trim()
+        if t.len() > 0 { out.push(t.clone()) }
+    }
+    out
+}
+
+/// The system roots plus `extra` (PEM). A Keychain (`.Der`) cannot take them: `strict` refuses then,
+/// for runs that use only the Keychain; without it they are left to the built-in list's client.
+pub layer ExtraRoots(extra: std.bytes.Bytes, strict: bool): std.sys.TlsRoots needs { std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let base = std.sys.TlsRoots.system_roots()?
+        if extra.len() == 0 { return base }
+        match base {
+            std.sys.RootSource.Pem { bytes } => {
+                let b = bytes.clone()
+                b.push_str("\n")
+                b.push_bytes(extra.view_of())
+                std.sys.RootSource.Pem { bytes: b }
+            },
+            std.sys.RootSource.Der { .. } => if !strict { base } else { fail std.sys.io(.Invalid, "extra CA files cannot be combined with FCB_KEYCHAIN=1") },
+        }
+    }
+}
