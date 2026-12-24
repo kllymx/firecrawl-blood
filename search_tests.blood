@@ -1,0 +1,66 @@
+namespace fcb
+
+test "the query is percent-encoded as UTF-8: accents, ñ, quotes, & and spaces" {
+    assert searx_path(SearchReq { query: "café con leche" }) == "/search?q=caf%C3%A9%20con%20leche&format=json&safesearch=0"
+    assert searx_path(SearchReq { query: "Köln & \"places\" ñandú" }) == "/search?q=K%C3%B6ln%20%26%20%22places%22%20%C3%B1and%C3%BA&format=json&safesearch=0"
+    assert searx_path(SearchReq { query: "a=b?c#d/e+f" }) == "/search?q=a%3Db%3Fc%23d%2Fe%2Bf&format=json&safesearch=0"
+    assert searx_path(SearchReq { query: "opendata", lang: "es" }) == "/search?q=opendata&format=json&safesearch=0&language=es"
+    assert searx_path(SearchReq { query: "open data", site: "example.org", lang: "es-ES" }) == "/search?q=open%20data%20site%3Aexample.org&format=json&safesearch=0&language=es-ES"
+}
+
+test "a result is on a site when its host is the domain or a subdomain" {
+    assert on_site("https://www.example.org/x", "example.org")
+    assert on_site("https://example.org/x", "EXAMPLE.org")
+    for s in ["https://example.org", "*.example.org", ".example.org", "example.org./", "HTTPS://Example.org"] { assert on_site("https://www.example.org/x", s) }
+    assert !on_site("https://notexample.org/x", "example.org")
+    assert !on_site("https://example.org.evil.com/", "example.org")
+    assert on_site("https://anything.org/", "")
+}
+
+priv const SAMPLE: str = "{\"query\":\"q\",\"results\":[{\"url\":\"https://www.example.org/a\",\"title\":\" Guide A \",\"content\":\"Table of contents\",\"engines\":[\"google cse\",\"yandex\"],\"score\":1.5,\"publishedDate\":null},{\"url\":\"https://www.example.org/a\",\"title\":\"dup\",\"content\":\"\",\"engines\":[]},{\"url\":\"https://otra.com/b\",\"title\":\"B\",\"content\":\"x\",\"engines\":[\"bing\"],\"score\":0.5,\"publishedDate\":\"2026-01-02\"},{\"url\":\"javascript:alert(1)\",\"title\":\"bad\"},{\"url\":\"https://www.example.org/c\",\"title\":\"C\",\"content\":\"c\",\"engines\":[]}],\"unresponsive_engines\":[[\"duckduckgo\",\"Suspended: access denied\"],[\"mwmbl\",\"Timeout\"]]}"
+
+test "SearXNG's answer: urls once, only http(s), limit, site filter, and failed engines as warnings" {
+    let o = parse_searx(SAMPLE, 10, "", false)
+    assert o.error == ""
+    assert o.hits.len() == 3
+    assert o.hits[0].title == "Guide A"
+    assert o.hits[0].engines.len() == 2
+    assert o.hits[1].published == "2026-01-02"
+    assert o.warnings.len() == 2
+    assert o.warnings[0].contains("duckduckgo") && o.warnings[0].contains("Suspended")
+    assert parse_searx(SAMPLE, 1, "", false).hits.len() == 1
+    let s = parse_searx(SAMPLE, 10, "example.org", false)
+    assert s.hits.len() == 2 && s.hits[1].url == "https://www.example.org/c"
+}
+
+test "an answer that is not SearXNG's JSON is an error, never an empty result" {
+    assert parse_searx("<html>blocked</html>", 5, "", false).error.contains("JSON")
+    assert parse_searx("{\"hello\":1}", 5, "", false).error.contains("results")
+    assert parse_searx("", 5, "", false).error.contains("JSON")
+}
+
+test "the answer in Firecrawl's shape, with warnings and scrape notes" {
+    let o = parse_searx(SAMPLE, 2, "", false)
+    let pages: Vec<HitPage> = [HitPage { markdown: "# Hola" }, HitPage { skipped: "robots.txt" }]
+    let j = search_json(o, pages)
+    let v = std.json.Value.parse(j) catch { _ => return }
+    assert (v.get("success") catch { _ => std.json.Value.Null }).as_bool() ?? false
+    let web = (v.get("data") catch { _ => std.json.Value.Null }).get("web") catch { _ => return }
+    assert web.len() == 2
+    let w0 = web.at(0) catch { _ => return }
+    assert (w0.get("url") catch { _ => std.json.Value.Null }).as_str() == .Some("https://www.example.org/a")
+    assert (w0.get("description") catch { _ => std.json.Value.Null }).as_str() == .Some("Table of contents")
+    assert (w0.get("markdown") catch { _ => std.json.Value.Null }).as_str() == .Some("# Hola")
+    assert j.contains("\"skipped\":\"robots.txt\"")
+    assert j.contains("\"warning\":\"engine duckduckgo did not answer: Suspended: access denied; engine mwmbl did not answer: Timeout\"")
+    assert search_error_json("x \"y\"") == "{\"success\":false,\"error\":\"x \\\"y\\\"\"}"
+}
+
+test "long descriptions are cut to about 300 characters unless the whole text is asked for" {
+    let long = "ñandú ".repeat(200)
+    let body = "{\"results\":[{\"url\":\"https://e.com/\",\"title\":\"t\",\"content\":${std.json.encode(long)}}],\"unresponsive_engines\":[]}"
+    let short = parse_searx(body, 5, "", false)
+    assert short.hits[0].description.len() <= 304 && short.hits[0].description.ends_with("…")
+    assert parse_searx(body, 5, "", true).hits[0].description.len() == long.trim().len()
+    assert clip("corto", 300) == "corto"
+}

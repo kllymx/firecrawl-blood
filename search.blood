@@ -1,0 +1,382 @@
+/// Web search through a SearXNG instance (`fcb search`, `POST /v2/search`).
+///
+/// The SearXNG address comes from the configuration (`--searxng URL` or `FCB_SEARXNG_URL`), never
+/// from a request, and it is the one address `serve` may reach on a private network: the request
+/// goes over its own plain socket, so the private-address policy that guards every URL a client
+/// asks for (and every URL that turns up in the results) is left as it is. A SearXNG over https
+/// goes through the normal client and so is subject to that policy.
+namespace fcb
+
+pub struct SearxError { pub detail: str }
+
+pub struct SearchReq {
+    pub query: str
+    pub limit: u64 = 5
+    /// Keep only results on this domain (and its subdomains); also added to the query as `site:`.
+    pub site: str = ""
+    pub lang: str = ""
+    /// Keep each description whole; otherwise it is cut to about 300 characters.
+    pub full: bool = false
+}
+
+pub struct Hit {
+    pub url: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub engines: Vec<str> = []
+    pub published: str = ""
+}
+
+pub struct SearchOut {
+    pub hits: Vec<Hit> = []
+    /// Engines that did not answer, and anything else worth knowing, one line each.
+    pub warnings: Vec<str> = []
+    pub error: str = ""
+    /// SearXNG had results, whatever the filters left of them.
+    pub found: bool = false
+    /// The search was not made: too many are waiting.
+    pub busy: bool = false
+}
+
+/// The query as SearXNG wants it: percent-encoded UTF-8 (accents, ñ, quotes, & and everything else).
+pub fn searx_path(q: SearchReq) -> str {
+    let text = q.query.clone()
+    if q.site.len() > 0 { text.push(" site:"); text.push(bare_site(q.site)) }
+    let p = "/search?q="
+    std.url.encode_component(mut p, text)
+    p.push("&format=json&safesearch=0")
+    if q.lang.len() > 0 {
+        p.push("&language=")
+        std.url.encode_component(mut p, q.lang)
+    }
+    p
+}
+
+/// A site as people write it, down to its name: `https://example.org/`, `*.example.org`.
+priv fn bare_site(site: str) -> str {
+    let s = std.text.lower(site.trim())
+    for lead in ["https://", "http://", "*.", "."] { if s.starts_with(lead) { s = s[lead.len()..].clone() } }
+    s = s[..(s.find("/") ?? s.len())].clone()
+    if s.ends_with(".") { s = s[..(s.len() - 1)].clone() }
+    s
+}
+
+/// Whether `url` is on `site` or one of its subdomains.
+pub fn on_site(url: str, site: str) -> bool {
+    if site.len() == 0 { return true }
+    let u = std.url.parse(url) catch { _ => return false }
+    let h = std.text.lower(u.host)
+    // The parser writes köln.de as xn--kln-sna.de: the filter has to be written the same way.
+    let given = std.url.parse("http://${bare_site(site)}/") catch { _ => return false }
+    let s = std.text.lower(given.host)
+    h == s || h.ends_with(".$s")
+}
+
+priv fn jtext(v: std.json.Value, key: str) -> str {
+    let x = v.get(key) catch { _ => return "" }
+    x.as_str() ?? ""
+}
+
+/// The most of a description that is kept, unless the whole is asked for.
+pub const DESC_MAX: u64 = 300
+
+/// `text` cut to about `max` bytes at a character boundary, with an ellipsis when it was cut.
+pub fn clip(text: str, max: u64) -> str {
+    if max == 0 || text.len() <= max { return text.clone() }
+    let at = text.floor_char_boundary(max)
+    let cut = text[0..at].trim().clone()
+    "$cut…"
+}
+
+/// SearXNG's JSON answer, cut down to `limit` results (duplicate URLs once).
+pub fn parse_searx(text: str, limit: u64, site: str, full: bool) -> SearchOut {
+    let out = SearchOut {}
+    let v = std.json.Value.parse(text) catch { _ => { out.error = "SearXNG did not answer with JSON (is the address a SearXNG, and is format=json enabled?)"; return out } }
+    let seen: Set<str> = []
+    let res = v.get("results") catch { _ => { out.error = "SearXNG's answer has no results list"; return out } }
+    for i in 0..res.len() {
+        if out.hits.len() >= limit { break }
+        let r = res.at(i) catch { _ => continue }
+        let url = jtext(r, "url")
+        if url != one_line(url) || !(url.starts_with("http://") || url.starts_with("https://")) { continue }
+        out.found = true
+        if !on_site(url, site) { continue }
+        if !seen.insert(url.clone()) { continue }
+        let h = Hit { url: url.clone(), title: jtext(r, "title").trim().clone(), description: clip(jtext(r, "content").trim().clone(), if full { 0 } else { DESC_MAX }), published: jtext(r, "publishedDate") }
+        let eng = r.get("engines") catch { _ => std.json.Value.Null }
+        for k in 0..eng.len() { let e = eng.at(k) catch { _ => continue }; h.engines.push(e.as_str() ?? "") }
+        out.hits.push(h)
+    }
+    let un = v.get("unresponsive_engines") catch { _ => std.json.Value.Null }
+    for i in 0..un.len() {
+        let e = un.at(i) catch { _ => continue }
+        let name = (e.at(0) catch { _ => std.json.Value.Null }).as_str() ?? "?"
+        let why = (e.at(1) catch { _ => std.json.Value.Null }).as_str() ?? ""
+        out.warnings.push(one_line("engine $name did not answer: $why"))
+    }
+    out
+}
+
+// ---------------------------------------------------------------- a plain GET over a socket
+
+priv fn serr(d: str) -> SearxError { SearxError { detail: d.clone() } }
+
+priv fn plain_io(fd: std.os.Fd, request: str, deadline: u64, max: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SearxError } {
+    let poll = std.sys.Poll.open() catch { _ => fail serr("poll") }
+    let events: Vec<std.sys.PollEvent> = []
+    let out = std.bytes.Bytes.new()
+    let failure = ""
+    try {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Net.send(fd, std.bytes.of_str(request))?
+        loop () {
+            if std.sys.Clock.now() >= deadline { failure = "timed out"; break }
+            if out.len() > max { failure = "answer too large"; break }
+            std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+            let w = http.poll.wait_until(mut poll, mut events, Option.Some(deadline), Option.None)?
+            match w {
+                .Ready => (),
+                .TimedOut => { failure = "timed out"; break },
+                .Cancelled => { failure = "cancelled"; break },
+            }
+            let n = std.sys.Net.recv_upto(fd, mut out, 65536)?
+            if n == 0 { break }
+        }
+    } catch { e => failure = std.text.show(e) }
+    std.sys.Poll.close(mut poll) ?? ()
+    if failure.len() > 0 { fail serr(failure) }
+    out
+}
+
+/// One GET to `ip:port`; the status and the body (chunked or not).
+pub fn plain_get(ip: str, port: u16, host_hdr: str, path: str, timeout_ms: u64, max: u64) -> (u16, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SearxError } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let v4 = match http.parse_ip(ip) {
+        Option.Some { value: http.Ip.V4 { addr } } => addr,
+        _ => fail serr("only IPv4 addresses are supported: $ip"),
+    }
+    let to = Option.Some { value: std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1_000_000).to_i64() } }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(v4), port), to) catch { e => fail serr("cannot connect to $ip:$port: ${std.text.show(e)}") }
+    let request = "GET $path HTTP/1.1\r\nHost: $host_hdr\r\nUser-Agent: fcb\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    let raw = try { plain_io(fd, request, deadline, max)? } catch {
+        SearxError { detail } => {
+            std.sys.Net.close(move fd) ?? ()
+            fail serr(detail)
+        }
+    }
+    std.sys.Net.close(move fd) ?? ()
+    let b = raw.view_of()
+    let he = find_crlf2(b, 0)
+    if he >= b.len { fail serr("no HTTP answer") }
+    let head = parse_head(std.text.from_utf8_lossy(b[0..he]), "searxng") catch { _ => fail serr("bad HTTP answer") }
+    let body_raw = b[(he + 4)..b.len]
+    let body: Vec<u8> = if head.chunked { dechunk(body_raw, max, "searxng") catch { _ => fail serr("bad chunked answer") } } else { body_raw.to_vec() }
+    (head.status, body)
+}
+
+// ---------------------------------------------------------------- the service
+
+/// Searching, as a service so the commands and the API say only that they need `Searx`.
+pub shareable service Searx {
+    fn query(q: SearchReq) -> SearchOut;
+}
+
+/// SearXNG at `base`. At most one search starts per `delay_ms`, whoever asks: the engines behind it
+/// block bursts. A caller that would wait more than ten slots is told to come back.
+pub layer SearxNG(base: str, delay_ms: u64): Searx needs { Web, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let slot: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn query(q: SearchReq) -> SearchOut {
+        let out = SearchOut {}
+        if base.len() == 0 {
+            out.error = "no SearXNG address: pass --searxng URL or set FCB_SEARXNG_URL"
+            return out
+        }
+        if q.query.trim().len() == 0 { out.error = "empty query"; return out }
+        let wrong = "the SearXNG address must look like http://host:port, without user or password"
+        let u = std.url.parse(base) catch { _ => { out.error = wrong; return out } }
+        if !(u.scheme == "http" || u.scheme == "https") || u.host.len() == 0 || base.contains("@") { out.error = wrong; return out }
+        let wait: u64 = std.sync.Shared.with_mutex<u64, u64>(slot, |mut next: u64| -> u64 {
+            let now = std.sys.Clock.now()
+            let at = if next > now { next } else { now }
+            if delay_ms > 0 && at - now > delay_ms * 1_000_000 * 10 {
+                std.u64.MAX
+            } else {
+                next = at + delay_ms * 1_000_000
+                at - now
+            }
+        })
+        if wait == std.u64.MAX { out.error = "too many searches waiting; try again in a moment"; out.busy = true; return out }
+        pause_ns(wait)
+        // An instance may live below a path (https://example.org/searxng/).
+        let under = if u.path.ends_with("/") { u.path[..(u.path.len() - 1)].clone() } else { u.path.clone() }
+        let path = "$under${searx_path(q)}"
+        let text = ""
+        if u.scheme == "http" {
+            let port: u16 = u.port ?? 80
+            let addrs = http.HostLookup.resolve(u.host) catch { _ => { out.error = "cannot resolve ${u.host}"; return out } }
+            let last = "no address"
+            let got = false
+            for a in addrs {
+                if got { break }
+                let hh = if u.port is .Some(p) { "${u.host}:$p" } else { u.host.clone() }
+                let r: Result<(u16, Vec<u8>), SearxError> = try plain_get(a, port, hh, path, 30_000, 8_388_608)
+                match r {
+                    .Ok(rep) => {
+                        let (status, body) = rep
+                        if status != 200 { out.error = "SearXNG answered HTTP $status${forbidden(status.to_u64())}"; return out }
+                        text = std.text.from_utf8_lossy(body.view_of())
+                        got = true
+                    },
+                    .Err(e) => { last = e.detail.clone() },
+                }
+            }
+            if !got { out.error = "SearXNG at ${u.origin()} is not reachable: $last"; return out }
+        } else {
+            let req = http.ClientRequest.get("${u.origin()}$path")
+            let r = Web.send(req, false) catch { e => { out.error = "SearXNG at ${u.origin()} is not reachable: ${std.text.show(e)}"; return out } }
+            if r.status != 200 { out.error = "SearXNG answered HTTP ${r.status}${forbidden(r.status.to_u64())}"; return out }
+            text = body_text(r)
+        }
+        let parsed = parse_searx(text, q.limit, q.site, q.full)
+        if parsed.error.len() > 0 { return parsed }
+        if !parsed.found && parsed.warnings.len() > 0 {
+            parsed.error = "no results, and these engines did not answer: ${std.text.join(parsed.warnings, "; ")}"
+        }
+        parsed
+    }
+}
+
+/// SearXNG answers 403 to a format that its settings do not list.
+priv fn forbidden(status: u64) -> str {
+    if status == 403 { " (is json among search.formats in its settings?)" } else { "" }
+}
+
+// ---------------------------------------------------------------- output and scraping the hits
+
+/// What a hit became when it was scraped.
+pub struct HitPage {
+    pub markdown: str = ""
+    /// The page's metadata as JSON: title, the address it was found at, the one it ended at, status.
+    pub metadata: str = ""
+    /// "firecrawl-cloud" when the page came from there.
+    pub cloud: str = ""
+    /// Why the page may not be what the site shows to people: a bot check, a 403.
+    pub warning: str = ""
+    pub skipped: str = ""
+    pub error: str = ""
+}
+
+/// When scraping the hits of one search stops, in ms: what is left is reported as not reached.
+priv const HITS_MAX_MS: u64 = 180_000
+
+/// What robots.txt said, and when each host may be asked again.
+priv struct Manners {
+    robots: Map<str, Robots>
+    next_ns: Map<str, u64>
+}
+
+/// Waits for `origin`'s turn and answers whether robots.txt lets `url` be fetched.
+priv fn Manners.admit(mut m: Manners, url: str, delay_ms: u64, ignore_robots: bool) -> bool needs { Web, std.sys.Clock } {
+    let u = std.url.parse(url) catch { _ => return true }
+    let origin = u.origin()
+    let pause = delay_ms
+    if !ignore_robots {
+        if !m.robots.contains(origin) { m.robots.insert(origin.clone(), load_robots(origin)) }
+        let rb = m.robots.get(origin) catch { _ => Robots {} }
+        if !robots_allowed(rb, filter_target(url)) { return false }
+        pause = std.num.max(pause, rb.delay_ms)
+    }
+    let now = std.sys.Clock.now()
+    let at = m.next_ns.lookup(u.host) ?? now
+    if at > now { pause_ns(at - now) }
+    m.next_ns.insert(u.host.clone(), std.num.max(at, now) + pause * 1_000_000)
+    true
+}
+
+/// Scrapes each hit with the normal scrape and its limits, one page at a time with `delay_ms`
+/// (or the site's Crawl-delay) between two on the same host. robots.txt is asked before every
+/// request, the ones a redirect leads to included.
+pub fn scrape_hits(hits: Vec<Hit>, main_only: bool, timeout_ms: u64, delay_ms: u64, ignore_robots: bool, cloud: CloudCfg) -> Vec<HitPage> needs { Web, Pdf, std.sys.Clock } {
+    let out: Vec<HitPage> = []
+    let m = Manners { robots: Map.new(), next_ns: Map.new() }
+    let end = std.sys.Clock.now() + HITS_MAX_MS * 1_000_000
+    for h in hits {
+        let at = h.url.clone()
+        let page = HitPage { error: "more than 10 redirects" }
+        for _ in 0..11 {
+            if std.sys.Clock.now() >= end { page = HitPage { error: "not reached: the search took too long" }; break }
+            if !m.admit(at, delay_ms, ignore_robots) { page = HitPage { skipped: "robots.txt" }; break }
+            let got = get_page(at, timeout_ms, false)
+            if got.error.len() == 0 && got.response.status >= 300 && got.response.status < 400 && got.response.header("Location") is .Some(to) {
+                at = (std.url.resolve(at, to) catch { _ => { page = HitPage { error: "bad redirect" }; break } }).href()
+                continue
+            }
+            let s = scrape_got(at, got, main_only, cloud)
+            page = if s.ok { HitPage { markdown: s.markdown.clone(), metadata: metadata_of(s.data_json, h.url), cloud: if s.source == "local" { "" } else { s.source.clone() }, warning: s.warning.clone() } } else { HitPage { error: s.error.clone() } }
+            break
+        }
+        out.push(page)
+    }
+    out
+}
+
+/// The metadata of a scraped page, `sourceURL` being the result it came from whatever the redirects.
+priv fn metadata_of(doc: str, source: str) -> str {
+    let v = std.json.Value.parse(doc) catch { _ => return "" }
+    let m = v.get("metadata") catch { _ => return "" }
+    let status = (m.get("statusCode") catch { _ => std.json.Value.Null }).as_u64() ?? 0
+    let out = "{\"title\":${std.json.encode(jtext(m, "title"))},\"description\":${std.json.encode(jtext(m, "description"))}"
+    out.push(",\"sourceURL\":${std.json.encode(source)},\"url\":${std.json.encode(jtext(m, "url"))},\"statusCode\":$status}")
+    out
+}
+
+/// Firecrawl's shape: `{"success":true,"data":{"web":[{url,title,description}]}}`, plus what scraping added.
+pub fn search_json(o: SearchOut, pages: Vec<HitPage>) -> str {
+    let out = "{\"success\":true,\"data\":{\"web\":["
+    for i in 0..o.hits.len() {
+        if i > 0 { out.push(",") }
+        let h = o.hits[i].clone()
+        out.push("{\"url\":${std.json.encode(h.url)},\"title\":${std.json.encode(h.title)},\"description\":${std.json.encode(h.description)}")
+        out.push(",\"engines\":${js_list(h.engines)}")
+        if h.published.len() > 0 { out.push(",\"publishedDate\":${std.json.encode(h.published)}") }
+        if i < pages.len() {
+            let p = pages[i].clone()
+            if p.markdown.len() > 0 { out.push(",\"markdown\":${std.json.encode(p.markdown)}") }
+            if p.metadata.len() > 0 { out.push(",\"metadata\":${p.metadata}") }
+            if p.cloud.len() > 0 { out.push(",\"source\":${std.json.encode(p.cloud)}") }
+            if p.warning.len() > 0 { out.push(",\"scrape\":{\"warning\":${std.json.encode(p.warning)}}") }
+            if p.skipped.len() > 0 { out.push(",\"scrape\":{\"skipped\":${std.json.encode(p.skipped)}}") }
+            if p.error.len() > 0 { out.push(",\"scrape\":{\"error\":${std.json.encode(p.error)}}") }
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    if o.warnings.len() > 0 { out.push(",\"warning\":${std.json.encode(std.text.join(o.warnings, "; "))}") }
+    out.push("}")
+    out
+}
+
+pub fn search_error_json(msg: str) -> str {
+    "{\"success\":false,\"error\":${std.json.encode(msg)}}"
+}
+
+/// Plain text for a terminal.
+pub fn search_text(o: SearchOut, pages: Vec<HitPage>) -> str {
+    let out = ""
+    for i in 0..o.hits.len() {
+        let h = o.hits[i].clone()
+        out.push("${i + 1}. ${one_line(h.title)}\n   ${one_line(h.url)}\n")
+        if h.description.len() > 0 { out.push("   ${one_line(h.description)}\n") }
+        if i < pages.len() {
+            let p = pages[i].clone()
+            if p.skipped.len() > 0 { out.push("   [not scraped: ${p.skipped}]\n") }
+            if p.error.len() > 0 { out.push("   [scrape failed: ${one_line(p.error)}]\n") }
+            if p.cloud.len() > 0 { out.push("   [from ${p.cloud}]\n") }
+            if p.warning.len() > 0 { out.push("   [warning: ${one_line(p.warning)}]\n") }
+            if p.markdown.len() > 0 { out.push("\n${p.markdown}\n\n----\n") }
+        }
+        out.push("\n")
+    }
+    out
+}

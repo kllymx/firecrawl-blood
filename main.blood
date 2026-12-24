@@ -10,7 +10,14 @@ usage:
                   [--delay MS] [--per-domain N] [--include P]... [--exclude P]... [--no-sitemap]
   fcb map <url> [--limit N] [--search TEXT] [--public-only] [--include P]... [--exclude P]...
                 [--ignore-robots] [--no-sitemap]
-  fcb serve [--port 3002] [--allow-private]   POST /v2/scrape on 127.0.0.1
+  fcb search <query> [--limit N] [--site DOMAIN] [--lang es] [--json] [--scrape] [--full-text] [--searxng URL]
+  fcb serve [--port 3002] [--allow-private]   POST /v2/scrape and /v2/search on 127.0.0.1
+
+Search uses your SearXNG (--searxng URL or FCB_SEARXNG_URL, e.g. http://127.0.0.1:8080): results come as
+text, or as Firecrawl's data.web list with --json. --scrape also fetches each result (robots.txt
+obeyed, same limits as scrape). The server spaces searches by
+FCB_SEARCH_DELAY_MS (2000); between runs of fcb search the pause is yours. Engines that fail
+are reported as warnings, not hidden.
 
 Politeness (crawl; --delay also spaces several pages of one site in scrape): --delay MS pauses
 between request starts (0), --per-domain N caps the connections at once; a robots.txt Crawl-delay
@@ -46,6 +53,12 @@ priv struct Args {
     ignore_robots: bool = false
     tls12_no_ems: Vec<str> = []
     no_pdf: bool = false
+    searxng: str = ""
+    site: str = ""
+    lang: str = ""
+    json_out: bool = false
+    full_text: bool = false
+    scrape_hits: bool = false
     delay_ms: u64 = 0
     per_domain: u64 = 64
     include: Vec<str> = []
@@ -93,7 +106,6 @@ priv fn parse_args(argv: Vec<str>) -> Args {
         else if x == "--ignore-robots" { a.ignore_robots = true }
         else if x == "--tls12-no-ems" && has_next { a.tls12_no_ems.push(next); i += 1 }
         else if x == "--no-pdf" { a.no_pdf = true }
-        else if x == "--json" { }
         else if x == "--no-sitemap" { a.no_sitemap = true }
         else if x == "--resume" { a.resume = true }
         else if x == "--delay" && has_next { a.delay_ms = num_flag(mut a, x, next, MS_MAX); i += 1 }
@@ -101,6 +113,12 @@ priv fn parse_args(argv: Vec<str>) -> Args {
         else if x == "--include" && has_next { a.include.push(next.clone()); i += 1 }
         else if x == "--exclude" && has_next { a.exclude.push(next.clone()); i += 1 }
         else if x == "--ca-file" && has_next { a.ca_files.push(next); i += 1 }
+        else if x == "--json" { a.json_out = true }
+        else if x == "--scrape" { a.scrape_hits = true }
+        else if x == "--full-text" { a.full_text = true }
+        else if x == "--searxng" && has_next { a.searxng = next.clone(); i += 1 }
+        else if x == "--site" && has_next { a.site = next.clone(); i += 1 }
+        else if x == "--lang" && has_next { a.lang = next.clone(); i += 1 }
         else if (x == "--timeout") && has_next { a.timeout_ms = num_flag(mut a, x, next, MS_MAX); i += 1 }
         else if (x == "--limit" || x == "-l") && has_next { a.limit = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
         else if x == "--max-depth" && has_next { a.max_depth = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
@@ -109,6 +127,7 @@ priv fn parse_args(argv: Vec<str>) -> Args {
         else if x == "--search" && has_next { a.search = next; i += 1 }
         else if (x == "--port" || x == "-p") && has_next { a.port = port_flag(mut a, next); i += 1 }
         else if x == "--repeat" && has_next { a.repeat = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
+        else if x == "--" { while i + 1 < argv.len() { i += 1; if a.cmd.len() == 0 { a.cmd = argv[i].clone() } else { a.targets.push(argv[i].clone()) } } }
         else if x.starts_with("-") && x != "-" { if a.bad.len() == 0 { a.bad = "unknown flag $x" } }
         else if a.cmd.len() == 0 { a.cmd = x }
         else { a.targets.push(x) }
@@ -247,6 +266,27 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, Pdf, std.sys.Stdio, std.sys.Fs, st
     0
 }
 
+priv fn cmd_search(a: Args) -> u8 needs { Web, Pdf, Searx, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let q = std.text.join(a.targets, " ")
+    let limit = if a.limit == 0 { 5 } else { std.num.min(a.limit, 50) }
+    let out = Searx.query(SearchReq { query: q, limit, site: a.site.clone(), lang: a.lang.clone(), full: a.full_text })
+    if out.error.len() > 0 {
+        if a.json_out { say(search_error_json(out.error)); say("\n") } else { std.sys.Stdio.eprintln(out.error) }
+        return 1
+    }
+    let pages: Vec<HitPage> = []
+    if a.scrape_hits { pages = scrape_hits(out.hits, !a.full, a.timeout_ms, a.delay_ms, a.ignore_robots, cloud_cfg()) }
+    if a.json_out {
+        say(search_json(out, pages))
+        say("\n")
+    } else {
+        for w in out.warnings { std.sys.Stdio.eprintln("warning: $w") }
+        if out.hits.len() == 0 { std.sys.Stdio.eprintln("no results") }
+        say(search_text(out, pages))
+    }
+    0
+}
+
 /// `fcb file <path> <base-url> [--full-page] [--repeat N]`: converts a saved page, for benchmarks.
 priv fn cmd_file(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if a.targets.len() < 2 { say(HELP); return 2 }
@@ -259,7 +299,7 @@ priv fn cmd_file(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-priv fn run(a: Args) -> u8 needs { Web, Pdf, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn run(a: Args) -> u8 needs { Web, Pdf, Searx, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     if a.cmd == "--version" || a.cmd == "version" { say("fcb ${VERSION}\n"); return 0 }
     if a.cmd.len() == 0 || a.cmd == "help" || a.cmd == "--help" || a.cmd == "-h" { say(HELP); return 0 }
     if a.bad.len() > 0 { std.sys.Stdio.eprintln(a.bad); say(HELP); return 2 }
@@ -267,6 +307,7 @@ priv fn run(a: Args) -> u8 needs { Web, Pdf, std.sys.Stdio, std.sys.Fs, std.sys.
     if a.cmd == "scrape" { return cmd_scrape(a) }
     if a.cmd == "crawl" { return cmd_crawl(a) }
     if a.cmd == "map" { return cmd_map(a) }
+    if a.cmd == "search" { return cmd_search(a) }
     if a.cmd == "file" { return cmd_file(a) }
     if a.cmd == "serve" { return cmd_serve(a.port) }
     std.sys.Stdio.eprintln("unknown command ${a.cmd}")
@@ -274,7 +315,7 @@ priv fn run(a: Args) -> u8 needs { Web, Pdf, std.sys.Stdio, std.sys.Fs, std.sys.
     2
 }
 
-/// Everything below the network policy: the client the command talks through, and PDFs.
+/// Everything below the network policy: the client the command talks through, PDFs and search.
 priv fn with_client(a: Args, allow_private: bool, no_ems: Vec<str>, extra: std.bytes.Bytes) -> u8
     needs { http.HostLookup, std.sys.Host, std.tasks.Tasks } {
     let cfg = client_config(allow_private)
@@ -285,11 +326,13 @@ priv fn with_client(a: Args, allow_private: bool, no_ems: Vec<str>, extra: std.b
         std.sys.Stdio.eprintln("${pdf.problem}: this crawl leaves them out")
         a.no_pdf = true
     }
+    let searx_base = if a.searxng.len() > 0 { a.searxng.clone() } else { std.os.env("FCB_SEARXNG_URL") catch { _ => "" } }
+    let search_delay = std.num.min(std.num.parse_u64(std.os.env("FCB_SEARCH_DELAY_MS") catch { _ => "" }) ?? 2000, MS_MAX)
     provide { http.Client.Reactor(cfg), Direct } {
-        provide { Tls12Fallback(allow_private, no_ems), Poppler(pdf.exe, pdf.problem, pdf.timeout_s, pdf.max_text) } {
+        provide { Tls12Fallback(allow_private, no_ems), SearxNG(searx_base, search_delay), Poppler(pdf.exe, pdf.problem, pdf.timeout_s, pdf.max_text) } {
             if keychain || !(std.os.target() is .MacOs) { return run(a) }
             provide { BuiltInRoots, ExtraRoots(extra, false), http.Client.Reactor(cfg), OrOuter } {
-                provide { Tls12Fallback(allow_private, no_ems) } { run(a) }
+                provide { Tls12Fallback(allow_private, no_ems), SearxNG(searx_base, search_delay) } { run(a) }
             }
         }
     }

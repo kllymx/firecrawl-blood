@@ -34,7 +34,7 @@ print(fc.scrape("https://example.com/").markdown[:200])
 
 ## Firecrawl Cloud fallback
 
-By default, `scrape` and `serve` can retry a page through Firecrawl Cloud after a connection failure, a bot check, or a response that fcb can't parse locally, such as an Office file or a PDF that `pdftotext` could not read (it is missing, the file is damaged, encrypted or only has scanned pages, or a limit was hit). Cloud results carry `"source": "firecrawl-cloud"`. `crawl` and `map` don't use that fallback.
+By default, `scrape`, `serve` and `search --scrape` can retry a page through Firecrawl Cloud after a connection failure, a bot check, or a response that fcb can't parse locally, such as an Office file or a PDF that `pdftotext` could not read (it is missing, the file is damaged, encrypted or only has scanned pages, or a limit was hit). Cloud results carry `"source": "firecrawl-cloud"`. `crawl` and `map` don't use that fallback.
 
 | Variable | Effect |
 |---|---|
@@ -48,7 +48,7 @@ The cloud request includes the full URL (including query parameters), Markdown f
 
 - Cloud metadata and link-local addresses (169.254.0.0/16, 100.100.100.200, fe80::/10, and their IPv4-mapped forms) are always refused, after DNS resolution.
 - `serve` listens on 127.0.0.1 only and has no client authentication. Don't expose it to the network. It refuses localhost and private network targets unless you pass `--allow-private`, and requests that come from a web page: an `Origin` or `Host` that is not this machine gets a 403.
-- On the command line, `scrape`, `crawl` and `map` can reach your LAN, as Local's do. `--public-only` turns that off.
+- On the command line, `scrape`, `crawl`, `map` and `search --scrape` can reach your LAN, as Local's do. `--public-only` turns that off.
 - Sitemaps are read only from the site being crawled, whoever names them: robots.txt, a redirect or a sitemap index.
 - **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA. Without `FCB_KEYCHAIN=1`, a server that speaks only TLS 1.2 is checked against the list and `--ca-file`, not against the Keychain; that variable does not go together with `--ca-file`.
 
@@ -76,11 +76,42 @@ sh install.sh --version 0.0.20          # about 230 MB in ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood pkg fetch     # the http package, pinned to v0.0.20 in package.lock
-blood test          # needs pdftotext (poppler-utils); ok ... passed=47 failed=0
+blood test          # needs pdftotext (poppler-utils); ok ... passed=53 failed=0
 blood build         # writes ./fcb (optimized; about 4 s on an M5 Max, 36 s on a 4-core VM)
 ```
 
 On a pre-Haswell x86-64 CPU, build with `BLOOD_CPU=generic blood build`.
+
+## Search (SearXNG)
+
+```sh
+export FCB_SEARXNG_URL=http://127.0.0.1:8080            # or --searxng URL
+./fcb search "café con leche" --limit 5 --site example.org --lang es
+./fcb search "open data" --json --scrape            # Firecrawl's data.web[] list, each result fetched
+curl -s localhost:3002/v2/search -d '{"query":"open data","limit":5,"scrapeOptions":{"formats":["markdown"]}}'
+```
+
+Works with any SearXNG that has the JSON format enabled. Results are always filtered by `--site` here too, because not
+every source honours `site:`; descriptions are cut to about 300 characters unless `--full-text` (`"fullText": true` in the API). The query is percent-encoded as UTF-8 (accents, ñ, quotes and `&` are safe).
+Engines that fail (a CAPTCHA, a suspended engine) are listed as warnings next to the results; if some
+fail and SearXNG has no results at all, or it is down or answers something that is not JSON, it is an error with the reason (exit 1; HTTP 502 from
+`serve`). In `serve`, searches are spaced by `FCB_SEARCH_DELAY_MS` (2000), so a burst does not get the
+engines blocked, and once ten are waiting the next gets a 429; `fcb search` runs one search, so a loop in the shell has to pause by itself. One search is one request to SearXNG
+(no paging): 5 results unless `--limit` says otherwise, at most 50, or 20 in `serve`.
+
+The API reads `query`, `limit`, `lang`, `site`, `fullText` and `scrapeOptions.onlyMainContent`; other Firecrawl fields
+(`includeDomains`, `sources`, `tbs`, `location`) are ignored. There is no `/v1/search`, whose answer has another shape.
+`--scrape` (and `scrapeOptions` in the API) scrapes each result with the normal scrape and its limits, and **obeys robots.txt**:
+a disallowed page is not fetched and is marked `"scrape":{"skipped":"robots.txt"}` (`--ignore-robots` turns that off on the command line); pages of one host are spaced by `--delay`
+(500 ms in `serve`) or the site's `Crawl-delay`.
+**Network policy:** the SearXNG address comes only from the configuration (`--searxng` / `FCB_SEARXNG_URL`), never from a request,
+and is the only private address `serve` will talk to. The URLs in the results are fetched under the usual policy: `serve` still
+refuses private targets unless started with `--allow-private`. A SearXNG over `https://` goes through the normal client and so
+needs a public address, or `--allow-private`. It must have an IPv4 address and no user or password. Scraping the results of one search
+takes up no new page after 180 s; those left say so. Tests: `python3 tests/search_fake.py ./fcb` (a fake SearXNG).
+
+A result can also go through the [cloud fallback](#firecrawl-cloud-fallback), like any page of `scrape`: it then says
+`"source": "firecrawl-cloud"`. A page that looks like a bot check or a refusal has a `"scrape":{"warning":...}`.
 
 ## Polite crawling
 
@@ -149,11 +180,12 @@ or non-PEM file stops the run.
 | `cloud.blood` | Firecrawl Cloud fallback |
 | `html.blood` | HTML to markdown, main-content rules, metadata |
 | `crawl.blood` | robots.txt, sitemaps, `map`, the crawl worker pool |
-| `serve.blood` | `/v2/scrape` server |
+| `serve.blood` | `/v2/scrape` and `/v2/search` server |
 | `roots.blood` | Mozilla's CA certificates, generated by `tools/mkroots.py` |
 | `tls12.blood`, `tls12_conn.blood`, `fetch12.blood` | TLS 1.2 client and the HTTP request over it |
 | `roots_extra.blood` | `--ca-file` |
 | `pdf.blood` | PDF to text through `pdftotext` |
+| `search.blood` | SearXNG search, `search_tests.blood`, `tests/search_fake.py` |
 | `tests/*_hostile.py` | servers, sites, journals and callers that misbehave |
 | `tests/crawl_polite.py` | pace, connections, robots, filters, sitemaps and resume against a logging local site |
 | `tests/tls12_integration.py` | TLS 1.2 against `openssl s_server`, with a damaging proxy |

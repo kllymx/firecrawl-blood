@@ -34,7 +34,7 @@ The Scrape API hit **10,993 pages/s** on saved pages served from memory with 64 
 
 ![Scrape API on saved pages: Blood 10,993 pages per second, Rust Local 980. Live docs crawl: Blood 5.1 seconds, Rust Local 5.9.](media/benchmarks.png)
 
-This compares two implementations, not two languages. `fcb` has a simpler HTML cleaner and returns less metadata. It doesn't render JavaScript or support search, and reads PDFs through `pdftotext`. [Full results, tradeoffs and scripts](BENCHMARKS.md).
+This compares two implementations, not two languages. `fcb` has a simpler HTML cleaner and returns less metadata. It doesn't render JavaScript; reading PDFs and searching need `pdftotext` and a SearXNG of your own ([guide](GUIDE.md)). [Full results, tradeoffs and scripts](BENCHMARKS.md).
 
 ## Install
 
