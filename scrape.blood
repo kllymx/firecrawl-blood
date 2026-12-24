@@ -67,7 +67,11 @@ pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -
             http.ClientResponse { status: 0 }
         }
     }
-    let refused = local_err.contains("is not allowed") || local_err.contains("bad url")
+    if local_err.len() == 0 {
+        // The converter wants the bytes the server meant, not their gzip.
+        if plain_body(r, MAX_BODY * 2) is .Some(b) { r = with_plain_body(r, b) } else { local_err = "the compressed body is damaged or too large" }
+    }
+    let refused = local_err.contains("not allowed") || local_err.contains("bad url")
     let blocked = local_err.len() > 0 && !refused
     let doc = Scraped {}
     let status = r.status.to_u64()
