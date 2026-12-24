@@ -189,7 +189,7 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, std.sys.Stdio, std.sys.Fs, std.sys
 /// `fcb file <path> <base-url> [--full-page] [--repeat N]`: converts a saved page, for benchmarks.
 priv fn cmd_file(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if a.targets.len() < 2 { say(HELP); return 2 }
-    let bytes = std.sys.Fs.read(a.targets[0]) catch { _ => { std.sys.Stdio.eprintln("cannot read ${a.targets[0]}"); return 1 } }
+    let bytes = std.sys.Fs.read(a.targets[0]) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read ${a.targets[0]}"); return 1 } }
     let html = std.text.from_utf8_lossy(bytes.view_of())
     let md = ""
     for _ in 0..a.repeat { md = to_markdown(html, a.targets[1], !a.full).markdown }
@@ -223,7 +223,7 @@ pub fn main() -> u8 {
             .with_allow_http(true)
             .with_allow_private_ips(if a.cmd == "serve" { a.allow_private } else { !a.public_only })
             .with_max_idle_per_host(64)
-        let keychain = (std.os.env("FCB_KEYCHAIN") catch { _ => "" }) == "1"
+        let keychain = (std.sys.Env.var("FCB_KEYCHAIN") ?? "") == "1"
         provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, http.Client.Reactor(cfg), Direct } {
             if keychain || !(std.os.target() is .MacOs) { return run(a) }
             provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter } { run(a) }

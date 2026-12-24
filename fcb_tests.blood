@@ -87,7 +87,7 @@ test "an unknown certificate authority falls back to the outer Web; other failur
             assert r.status == 200
         }
         provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(expired) }), OrOuter } {
-            let failed = try { Web.send(request("https://e.com/", 1000), false)?; false } catch { _ => true }
+            let failed = try { Web.send(request("https://e.com/", 1000), false)?; false } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => true }
             assert failed
         }
     }

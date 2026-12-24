@@ -10,7 +10,7 @@ pub struct CloudResult {
 }
 
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
-    let v = std.os.env(name) catch { _ => return fallback.clone() }
+    let v = std.os.env(name) catch { NotFound { .. } => return fallback.clone() }
     let t = v.trim().clone()
     if t.len() == 0 { fallback.clone() } else { t }
 }
@@ -46,7 +46,7 @@ pub fn with_source(obj: str, source: str) -> str {
 }
 
 priv fn json_field_str(v: std.json.Value, key: str) -> str {
-    let f = v.get(key) catch { _ => return "" }
+    let f = v.get(key) catch { NotFound { .. } => return "" }
     f.as_str() ?? ""
 }
 
@@ -70,7 +70,7 @@ pub fn cloud_scrape(url: str, main_only: bool, cfg: CloudCfg) -> CloudResult nee
         let r1 = req.with_header("x-origin", origin)?.with_header("User-Agent", "fcb/$VERSION")?
         if key.len() > 0 { r1.with_bearer(key)? } else { r1 }
     } catch {
-        _ => return CloudResult { error: "could not build the Firecrawl cloud request" },
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return CloudResult { error: "could not build the Firecrawl cloud request" },
     }
     let resp = Web.send(signed, false) catch {
         e => return CloudResult { error: "could not reach Firecrawl cloud: ${std.text.show(e)}" },
@@ -78,13 +78,13 @@ pub fn cloud_scrape(url: str, main_only: bool, cfg: CloudCfg) -> CloudResult nee
     let status = resp.status.to_u64()
     let text = body_text(resp)
     let v = std.json.Value.parse(text) catch {
-        _ => return CloudResult { error: "Firecrawl cloud returned $status" },
+        std.json.Bad { .. } => return CloudResult { error: "Firecrawl cloud returned $status" },
     }
     if status < 200 || status >= 300 {
         let msg = json_field_str(v, "error")
         return CloudResult { error: "Firecrawl cloud returned $status: $msg" }
     }
-    let data = v.get("data") catch { _ => return CloudResult { error: "Firecrawl cloud sent no data" } }
+    let data = v.get("data") catch { NotFound { .. } => return CloudResult { error: "Firecrawl cloud sent no data" } }
     CloudResult {
         ok: true,
         data_json: with_source(data.encode(), "firecrawl-cloud"),

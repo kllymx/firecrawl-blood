@@ -1099,7 +1099,7 @@ priv fn strip_edges(move md: std.bytes.Bytes) -> std.bytes.Bytes {
     out
 }
 
-pub fn strip_edge_link_blocks(md: str) -> str {
+priv fn strip_edge_link_blocks(md: str) -> str {
     let b = std.bytes.Bytes.with_capacity(md.len())
     b.push_str(md)
     text_of(strip_edges(move b))

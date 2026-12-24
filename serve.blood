@@ -31,12 +31,12 @@ priv layer ScrapeApi(cloud: CloudCfg): http.WorkerHandler needs { Web } {
 
 priv fn answer(text: str, cloud: CloudCfg) -> http.Response needs { Web } {
     let v = std.json.Value.parse(text) catch {
-        _ => return json_reply(400, "{\"success\":false,\"error\":\"body must be JSON\"}"),
+        std.json.Bad { .. } => return json_reply(400, "{\"success\":false,\"error\":\"body must be JSON\"}"),
     }
-    let url_v = v.get("url") catch { _ => std.json.Value.Null }
+    let url_v = v.get("url") catch { NotFound { .. } => std.json.Value.Null }
     let url = url_v.as_str() ?? ""
     if url.len() == 0 { return json_reply(400, "{\"success\":false,\"error\":\"url is required\"}") }
-    let main_v = v.get("onlyMainContent") catch { _ => std.json.Value.Null }
+    let main_v = v.get("onlyMainContent") catch { NotFound { .. } => std.json.Value.Null }
     let s = scrape_url(url, main_v.as_bool() ?? true, 30_000, cloud)
     json_reply(if s.ok { 200 } else { 502 }, envelope(s))
 }
@@ -60,7 +60,7 @@ priv fn serve_api(port: u16, cloud: CloudCfg) needs { Web, std.sys.Net, std.sys.
     }
     defer pool.release()
     let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, max_conns: SERVE_QUEUE }) catch {
-        _ => fail ServeError { message: "could not listen on 127.0.0.1:$port" },
+        std.sys.IoError { .. } => fail ServeError { message: "could not listen on 127.0.0.1:$port" },
     }
     defer handle.release()
     std.sys.Stdio.eprintln("fcb $VERSION serving the Firecrawl v2 scrape API on http://127.0.0.1:$port")
@@ -70,7 +70,7 @@ priv fn serve_api(port: u16, cloud: CloudCfg) needs { Web, std.sys.Net, std.sys.
             defer pool.close()
             let ended = provide { http.WorkerLane.FromPool(pool) } {
                 provide { ApiRoutes, http.Ticker.None, http.PipeLane.None } {
-                    try { srv.run()?; "" } catch { std.sys.IoError { kind, .. } => "$kind", _ => "two routes conflict" }
+                    try { srv.run()?; "" } catch { std.sys.IoError { kind, .. } => "$kind", http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => "two routes conflict" }
                 }
             }
             pool.close()

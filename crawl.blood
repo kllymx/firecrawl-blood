@@ -141,7 +141,7 @@ pub fn robots_allowed(r: Robots, path: str) -> bool {
 }
 
 pub fn load_robots(origin: str) -> Robots needs { Web } {
-    let r = fetch("$origin/robots.txt", 10_000) catch { _ => return Robots {} }
+    let r = fetch("$origin/robots.txt", 10_000) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return Robots {} }
     if !r.is_ok() { return Robots {} }
     parse_robots(body_text(r))
 }
@@ -157,7 +157,7 @@ pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64) -> Vec<str> needs { 
         let sm = queue[qi].clone()
         qi += 1
         if !seen_files.insert(sm.clone()) { continue }
-        let r = fetch(sm, 15_000) catch { _ => continue }
+        let r = fetch(sm, 15_000) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => continue }
         if !r.is_ok() { continue }
         let xml = body_text(r)
         let is_index = xml.contains("<sitemapindex")
@@ -175,7 +175,7 @@ pub fn map_site(start: str, limit: u64, search: str) -> Vec<str> needs { Web } {
     let domain = site_domain(host_key(start))
     let robots = load_robots(origin)
     let candidates = sitemap_urls(origin, robots.sitemaps, limit * 2)
-    let r = fetch(start, 30_000) catch { _ => http.ClientResponse { status: 0 } }
+    let r = fetch(start, 30_000) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => http.ClientResponse { status: 0 } }
     if r.is_ok() {
         let final_url = if r.url.len() > 0 { r.url.clone() } else { start.clone() }
         candidates.push(final_url.clone())
@@ -346,7 +346,7 @@ priv fn dispatch(mut f: Frontier, ch: std.sync.Channel<u64>, limit: u64) {
 
 priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web } {
     loop {
-        let i = ch.recv() catch { _ => break }
+        let i = ch.recv() catch { std.sync.ChannelClosed { .. } => break }
         let job = m.with { mut f => f.jobs[i].clone() }
         let v = visit(job, s.o)
         let fresh: Vec<str> = []
