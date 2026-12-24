@@ -1,0 +1,481 @@
+/// The TLS 1.2 handshake and the record stream over a socket (see tls12.blood for the messages).
+namespace fcb
+
+/// A TLS 1.2 connection that owns its socket, handshaking or established.
+pub linear struct Conn12 {
+    priv fd: std.os.Fd
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    priv rx: std.bytes.Bytes
+    priv hs: std.bytes.Bytes
+    priv app: std.bytes.Bytes
+    priv suite: Suite12
+    priv keys: Keys12
+    priv wseq: u64
+    priv rseq: u64
+    priv enc_w: bool
+    priv enc_r: bool
+    priv eof: bool
+    priv warned: bool = false
+    priv asked_again: u64 = 0
+    priv deadline: u64
+    pub suite_name: str
+}
+
+priv const RECORD_MAX_PLAIN: u64 = 16384
+priv const RECORD_MAX_FRAG: u64 = 16384 + 2048
+
+priv fn io_err(what: str, e: std.sys.IoError) -> Tls12Error {
+    e12(.Io, "$what: ${std.text.show(e)}")
+}
+
+priv fn default_suite() -> Suite12 {
+    Suite12 { code: 0xc02f, ecdsa: false, chacha: false, key_len: 16, hash: tls.HashAlg.Sha256 }
+}
+
+/// Wraps a connected socket; the connection owns the descriptor from here on.
+pub fn Conn12.open(move fd: std.os.Fd, deadline: u64) -> Conn12 needs { std.sys.Net, std.sys.Poll } fails { Tls12Error } {
+    let poll = try { std.sys.Poll.open()? } catch {
+        e => {
+            std.sys.Net.close(move fd) ?? ()
+            fail io_err("poll", e)
+        }
+    }
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        Option.None
+    } catch { e => Option.Some(e) }
+    if failed is .Some(e) {
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Net.close(move fd) ?? ()
+        fail io_err("poll register", e)
+    }
+    Conn12 {
+        fd, poll, events: [], rx: std.bytes.Bytes.new(), hs: std.bytes.Bytes.new(), app: std.bytes.Bytes.new(),
+        suite: default_suite(),
+        keys: Keys12 { ckey: [0; 32], skey: [0; 32], civ: [0; 12], siv: [0; 12] },
+        wseq: 0, rseq: 0, enc_w: false, enc_r: false, eof: false, deadline, suite_name: "",
+    }
+}
+
+/// Wipes the keys and closes the socket.
+pub fn Conn12.close(move c: Conn12) needs { std.sys.Net, std.sys.Poll } {
+    let Conn12 { fd, poll, events: _, rx, hs, app, suite: _, keys, wseq: _, rseq: _, enc_w: _, enc_r: _, eof: _, warned: _, asked_again: _, deadline: _, suite_name: _ } = move c
+    std.mem.volatile_zero(mut keys.ckey)
+    std.mem.volatile_zero(mut keys.skey)
+    std.mem.volatile_zero(mut keys.civ)
+    std.mem.volatile_zero(mut keys.siv)
+    rx.zeroize()
+    hs.zeroize()
+    app.zeroize()
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close(move fd) ?? ()
+}
+
+/// Sets the time (monotonic nanoseconds) by which the next operations must be done.
+pub fn Conn12.set_deadline(mut c: Conn12, deadline: u64) { c.deadline = deadline }
+
+priv fn Conn12.wait_ready(mut c: Conn12, what: std.sys.InterestFlag) needs { std.sys.Poll, std.sys.Clock } fails { Tls12Error } {
+    if std.sys.Clock.now() >= c.deadline { fail e12(.Timeout, "timed out") }
+    try {
+        std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(what))?
+    } catch { e => fail io_err("poll", e) }
+    let w = try { http.poll.wait_until(mut c.poll, mut c.events, Option.Some(c.deadline), Option.None)? } catch {
+        e => fail io_err("poll", e)
+    }
+    match w {
+        .Ready => (),
+        .TimedOut => fail e12(.Timeout, "timed out"),
+        .Cancelled => fail e12(.Io, "cancelled"),
+    }
+}
+
+/// Reads at least `need` bytes into `rx`; false at EOF with fewer.
+priv fn Conn12.fill(mut c: Conn12, need: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Tls12Error } {
+    while c.rx.len() < need {
+        c.wait_ready(.Readable)?
+        let n = try { std.sys.Net.recv_upto(c.fd, mut c.rx, 32768)? } catch {
+            e => {
+                if e.kind is std.sys.IoKind.WouldBlock { continue }
+                fail io_err("read", e)
+            }
+        }
+        if n == 0 { return false }
+    }
+    true
+}
+
+/// Sends all of `data`, giving up at the deadline when the server stops reading.
+priv fn Conn12.send_raw(mut c: Conn12, data: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Tls12Error } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n = try { std.sys.Net.send_from(c.fd, data, at)? } catch {
+            e => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) { fail io_err("write", e) }
+                c.wait_ready(.Writable)?
+                0
+            }
+        }
+        at += n
+    }
+}
+
+/// Sends one record, encrypted once our side has switched keys.
+priv fn Conn12.send_record(mut c: Conn12, typ: u8, plain: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Tls12Error } {
+    let frag: Vec<u8> = if c.enc_w {
+        if c.wseq >= 281474976710656 { fail e12(.Protocol, "write sequence exhausted") }
+        let f = record12_seal(c.suite, c.keys.ckey, c.keys.civ, c.wseq, typ, plain)
+        if f.len() == 0 { fail e12(.Protocol, "could not seal record") }
+        c.wseq += 1
+        f
+    } else { plain.to_vec() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(typ)
+    out.push_u16_be(0x0303)
+    out.push_u16_be(frag.len().to_u16())
+    out.push_bytes(frag.view_of())
+    c.send_raw(out)?
+}
+
+/// Reads and, when keys are on, decrypts one record: its type and plaintext.
+priv fn Conn12.read_record(mut c: Conn12) -> (u8, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Tls12Error } {
+    // Data already buffered never waits, so the deadline is checked here too.
+    if std.sys.Clock.now() >= c.deadline { fail e12(.Timeout, "timed out") }
+    if !c.fill(5)? {
+        if c.rx.len() == 0 { fail e12(.Closed, "connection closed without close_notify") }
+        fail e12(.Protocol, "truncated record header")
+    }
+    let hdr = c.rx.view_of()
+    let typ = hdr[0]
+    let ver = (hdr[1].to_u64() << 8) | hdr[2].to_u64()
+    let len = (hdr[3].to_u64() << 8) | hdr[4].to_u64()
+    if ver >> 8 != 3 { fail e12(.Protocol, "not a TLS record (version 0x${hex16(ver.to_u16())})") }
+    if typ < 20 || typ > 23 { fail e12(.Protocol, "unknown record type $typ") }
+    if len > RECORD_MAX_FRAG || (len > RECORD_MAX_PLAIN && !c.enc_r) { fail e12(.Protocol, "record too large") }
+    if !c.fill(5 + len)? { fail e12(.Protocol, "truncated record") }
+    let frag: Vec<u8> = c.rx.view_of()[5..(5 + len)].to_vec()
+    c.rx.consume(5 + len)
+    if !c.enc_r { return (typ, frag) }
+    let plain = record12_open(c.suite, c.keys.skey, c.keys.siv, c.rseq, typ, frag.view_of()) ?? fail e12(.Protocol, "bad record MAC")
+    c.rseq += 1
+    if plain.len() > RECORD_MAX_PLAIN { fail e12(.Protocol, "record too large") }
+    (typ, plain)
+}
+
+priv fn alert_error(body: [u8]) -> Tls12Error {
+    if body.len < 2 { return e12(.Protocol, "malformed alert") }
+    if body[1] == 0 { return e12(.Closed, "close_notify") }
+    e12(.Alert, "server sent alert ${body[1]} (level ${body[0]})")
+}
+
+/// The next whole handshake message: its type, its body and its bytes with the header.
+priv fn Conn12.next_hs(mut c: Conn12) -> (u8, Vec<u8>, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Tls12Error } {
+    loop () {
+        if c.hs.len() >= 4 {
+            let h = c.hs.view_of()
+            let n = (h[1].to_u64() << 16) | (h[2].to_u64() << 8) | h[3].to_u64()
+            if n > 65536 + 16384 { fail e12(.Protocol, "handshake message too large") }
+            if c.hs.len() >= 4 + n {
+                let raw: Vec<u8> = h[0..(4 + n)].to_vec()
+                let typ = raw[0]
+                let body: Vec<u8> = raw[4..(4 + n)].to_vec()
+                c.hs.consume(4 + n)
+                return (typ, body, raw)
+            }
+        }
+        let (rt, body) = c.read_record()?
+        if rt == 21 {
+            // Old virtual-host servers warn that they do not know the name, and go on.
+            if !c.enc_r && !c.warned && body.view_of() == b"\x01\x70" { c.warned = true; continue() }
+            fail alert_error(body.view_of())
+        }
+        if rt != 22 { fail e12(.Protocol, "record type $rt where a handshake message was expected") }
+        c.hs.push_bytes(body.view_of())
+        continue()
+    }
+}
+
+priv fn ecdh_x25519(k: [u8; 32], peer: [u8]) -> std.bytes.Bytes fails { Tls12Error } {
+    if peer.len != 32 { fail e12(.Protocol, "bad X25519 key share") }
+    let p: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut p[0..32], peer)
+    let out: [u8; 32] = [0; 32]
+    std.crypto.x25519_shared_into(k, p, mut out[0..32]) catch { _ => fail e12(.Protocol, "X25519 low-order point") }
+    let v = std.bytes.Bytes.new()
+    v.push_bytes(out[0..32])
+    std.mem.volatile_zero(mut out)
+    v
+}
+
+priv fn rand_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Tls12Error } {
+    std.sys.Random.bytes(n) catch { _ => fail e12(.Io, "no random bytes") }
+}
+
+priv fn rand32() -> [u8; 32] needs { std.sys.Random } fails { Tls12Error } {
+    let v = rand_bytes(32)?
+    let a: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut a[0..32], v.view_of())
+    a
+}
+
+/// Our ephemeral key for `group`: the public share to send and the pre-master secret computed
+/// against the server's share.
+priv fn key_exchange(group: u16, server_point: [u8], mut share: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Random } fails { Tls12Error } {
+    if group == 0x001d {
+        let k = rand32()?
+        share.push_bytes(std.crypto.x25519_public(k))
+        let pms = ecdh_x25519(k, server_point)?
+        std.mem.volatile_zero(mut k)
+        return pms
+    }
+    if group == 0x0017 {
+        if server_point.len != 65 || server_point[0] != 4 { fail e12(.Protocol, "bad P-256 point") }
+        let d: [u8; 32] = rand32()?
+        while !tls.p256_scalar_valid(d) { d = rand32()? }
+        tls.p256_public(d, mut share)
+        let s = tls.p256_shared(d, server_point) catch { _ => fail e12(.Protocol, "invalid P-256 point") }
+        let x = s.expose()
+        let v = std.bytes.Bytes.new()
+        v.push_bytes(x[0..32])
+        std.mem.volatile_zero(mut x)
+        s.wipe()
+        std.mem.volatile_zero(mut d)
+        return v
+    }
+    if group == 0x0018 {
+        if server_point.len != 97 || server_point[0] != 4 { fail e12(.Protocol, "bad P-384 point") }
+        let d: [u8; 48] = [0; 48]
+        let first = true
+        while first || !tls.p384_scalar_valid(d) {
+            first = false
+            let r = rand_bytes(48)?
+            let _ = std.slice.copy_bytes(mut d[0..48], r.view_of())
+        }
+        tls.p384_public(d, mut share)
+        let s = tls.p384_shared(d, server_point) catch { _ => fail e12(.Protocol, "invalid P-384 point") }
+        let x = s.expose()
+        let v = std.bytes.Bytes.new()
+        v.push_bytes(x[0..48])
+        std.mem.volatile_zero(mut x)
+        s.wipe()
+        std.mem.volatile_zero(mut d)
+        return v
+    }
+    fail e12(.Unsupported, "server chose a curve that was not offered (0x${hex16(group)})")
+}
+
+priv fn transcript_hash(alg: tls.HashAlg, t: std.bytes.Bytes) -> Vec<u8> {
+    let out: [u8; 64] = [0; 64]
+    tls.hash_into(alg, t.view_of(), mut out[0..alg.len()])
+    out[0..alg.len()].to_vec()
+}
+
+priv fn cert_fault_text(fault: tls.CertError) -> str {
+    match fault {
+        tls.CertError.UnknownIssuer => "unknown certificate authority (UnknownIssuer)",
+        tls.CertError.NameMismatch => "certificate is not valid for this host name (NameMismatch)",
+        tls.CertError.Expired => "certificate has expired (Expired)",
+        tls.CertError.NotYetValid => "certificate is not yet valid (NotYetValid)",
+        tls.CertError.BadEncoding => "a certificate in the chain is not built by the rules (BadEncoding)",
+        other => "certificate refused: ${std.text.show(other)}",
+    }
+}
+
+/// Reads the Certificate message into DER ranges of its body.
+priv fn cert_spans(body: [u8]) -> Vec<std.bytes.Span> fails { Tls12Error } {
+    let spans: Vec<std.bytes.Span> = []
+    if body.len < 3 { fail e12(.Protocol, "short Certificate") }
+    let total = (body[0].to_u64() << 16) | (body[1].to_u64() << 8) | body[2].to_u64()
+    if total + 3 != body.len { fail e12(.Protocol, "bad Certificate length") }
+    let at: u64 = 3
+    while at < body.len {
+        if at + 3 > body.len { fail e12(.Protocol, "bad Certificate entry") }
+        let n = (body[at].to_u64() << 16) | (body[at + 1].to_u64() << 8) | body[at + 2].to_u64()
+        at += 3
+        if at + n > body.len || n == 0 { fail e12(.Protocol, "bad Certificate entry") }
+        spans.push(std.bytes.Span { off: at.to_u32(), len: n.to_u32() })
+        at += n
+        if spans.len() > 10 { fail e12(.Protocol, "certificate chain too long") }
+    }
+    if spans.len() == 0 { fail e12(.Protocol, "server sent no certificate") }
+    spans
+}
+
+/// The whole client handshake. On failure the caller closes the connection.
+pub fn Conn12.handshake(mut c: Conn12, host: str, roots: tls.TrustStore, now: std.time.Timestamp, allow_no_ems: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Tls12Error } {
+    let name = tls.ServerName.parse(host) catch { _ => fail e12(.Cert, "invalid server name") }
+    let crandom = rand32()?
+    let tr = std.bytes.Bytes.new()
+    let ch = client_hello12(crandom, host)
+    tr.push_bytes(ch.view_of())
+    c.send_record(22, ch.view_of())?
+
+    // ServerHello
+    let (t0, sh_body, sh_raw) = c.next_hs()?
+    if t0 != 2 { fail e12(.Protocol, "expected ServerHello, got message type $t0") }
+    tr.push_bytes(sh_raw.view_of())
+    let sh = parse_server_hello12(sh_body.view_of())?
+    if downgrade_marked(sh.random) {
+        fail e12(.Downgrade, "server signalled a TLS 1.3 downgrade (ServerHello.random sentinel); refusing")
+    }
+    if !sh.ems && !allow_no_ems {
+        fail e12(.Unsupported, "server does not support extended_master_secret (RFC 7627); refusing. To accept it from this host, pass --tls12-no-ems $host or list it in FCB_TLS12_NO_EMS")
+    }
+    c.suite = sh.suite
+    c.suite_name = "TLS 1.2 0x${hex16(sh.suite.code)}${if sh.ems { "" } else { " without EMS" }}"
+
+    // Certificate, ServerKeyExchange, ServerHelloDone, in that order
+    let (t1, cert_body, cert_raw) = c.next_hs()?
+    if t1 != 11 { fail e12(.Protocol, "expected Certificate, got message type $t1") }
+    tr.push_bytes(cert_raw.view_of())
+    let (t2, ske_body, ske_raw) = c.next_hs()?
+    if t2 != 12 { fail e12(.Protocol, "expected ServerKeyExchange, got message type $t2") }
+    tr.push_bytes(ske_raw.view_of())
+    let (t3, done_body, done_raw) = c.next_hs()?
+    if t3 == 13 { fail e12(.Unsupported, "server asks for a client certificate") }
+    if t3 != 14 { fail e12(.Protocol, "expected ServerHelloDone, got message type $t3") }
+    if done_body.len() != 0 { fail e12(.Protocol, "bad ServerHelloDone") }
+    tr.push_bytes(done_raw.view_of())
+    if c.hs.len() != 0 { fail e12(.Protocol, "data after ServerHelloDone") }
+
+    // Certificate chain: roots, expiry, name, key usage.
+    let spans = cert_spans(cert_body.view_of())?
+    let verified = tls.verify_server_chain(roots, cert_body.view_of(), spans, name, now) catch {
+        tls.CertRejected { fault, depth } => fail e12(.Cert, "${cert_fault_text(fault)} at depth $depth")
+    }
+    let leaf = spans[0]
+    let leaf_der = cert_body.view_of()[leaf.off.to_u64()..(leaf.off.to_u64() + leaf.len.to_u64())]
+    // ServerKeyExchange signature under the leaf key
+    let ske = parse_ske12(ske_body.view_of())?
+    verify_ske12(sh.suite, ske, crandom, sh.random, verified.leaf.key, leaf_der)?
+
+    // Our share and the master secret (extended, RFC 7627)
+    let share = std.bytes.Bytes.new()
+    let pms = key_exchange(ske.group, ske.point.view_of(), mut share)?
+    let cke_body = std.bytes.Bytes.new()
+    cke_body.push_byte(share.len().to_u8())
+    cke_body.push_bytes(share.view_of())
+    let cke = std.bytes.Bytes.new()
+    cke.push_byte(16)
+    cke.push_u24_be(cke_body.len().to_u32())
+    cke.push_bytes(cke_body.view_of())
+    tr.push_bytes(cke.view_of())
+    let alg = sh.suite.hash
+    let session_hash = transcript_hash(alg, tr)
+    let master: [u8; 48] = [0; 48]
+    if sh.ems {
+        tls12_prf(alg, pms.view_of(), "extended master secret", session_hash.view_of(), mut master)
+    } else {
+        let rs = std.bytes.Bytes.new()
+        rs.push_bytes(crandom)
+        rs.push_bytes(sh.random)
+        tls12_prf(alg, pms.view_of(), "master secret", rs.view_of(), mut master)
+    }
+    pms.zeroize()
+    c.keys = tls12_keys(sh.suite, master, sh.random, crandom)
+    let fin_c: [u8; 12] = [0; 12]
+    tls12_prf(alg, master, "client finished", session_hash.view_of(), mut fin_c)
+
+    c.send_record(22, cke.view_of())?
+    c.send_record(20, b"\x01")?
+    c.enc_w = true
+    let fin = std.bytes.Bytes.new()
+    fin.push_byte(20)
+    fin.push_u24_be(12)
+    fin.push_bytes(fin_c)
+    c.send_record(22, fin.view_of())?
+    tr.push_bytes(fin.view_of())
+
+    // Server: ChangeCipherSpec then an encrypted Finished
+    let got_ccs = false
+    while !got_ccs {
+        let (rt, body) = c.read_record()?
+        if rt == 21 { fail alert_error(body.view_of()) }
+        if rt != 20 { fail e12(.Protocol, "record type $rt where ChangeCipherSpec was expected") }
+        if body.len() != 1 || body[0] != 1 { fail e12(.Protocol, "bad ChangeCipherSpec") }
+        got_ccs = true
+    }
+    if c.hs.len() != 0 { fail e12(.Protocol, "handshake data spans the key change") }
+    c.enc_r = true
+    let (t4, fin_body, _) = c.next_hs()?
+    if t4 != 20 { fail e12(.Protocol, "expected Finished, got message type $t4") }
+    let want: [u8; 12] = [0; 12]
+    let th = transcript_hash(alg, tr)
+    tls12_prf(alg, master, "server finished", th.view_of(), mut want)
+    if fin_body.len() != 12 || !std.crypto.ct_eq(fin_body.view_of(), want) { fail e12(.Protocol, "bad server Finished") }
+    if c.hs.len() != 0 { fail e12(.Protocol, "data after Finished") }
+    std.mem.volatile_zero(mut master)
+}
+
+/// Writes all of `data` as application data records.
+pub fn Conn12.write_all(mut c: Conn12, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Tls12Error } {
+    let at: u64 = 0
+    while at < data.len {
+        let n = std.num.min(RECORD_MAX_PLAIN, data.len - at)
+        c.send_record(23, data[at..(at + n)])?
+        at += n
+    }
+}
+
+/// Up to `max` bytes of application data; empty at the server's close_notify or EOF.
+pub fn Conn12.read_some(mut c: Conn12, max: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Tls12Error } {
+    loop () {
+        if c.app.len() > 0 {
+            let n = std.num.min(max, c.app.len())
+            let v: Vec<u8> = c.app.view_of()[0..n].to_vec()
+            c.app.consume(n)
+            return v
+        }
+        if c.eof { return [] }
+        // An end without close_notify is a truncation, and an error here.
+        let (rt, body) = c.read_record()?
+        if rt == 23 { c.app.push_bytes(body.view_of()); continue() }
+        if rt == 21 {
+            let e = alert_error(body.view_of())
+            if e.kind is .Closed { c.eof = true; return [] }
+            fail e
+        }
+        if rt == 22 {
+            // HelloRequest asks for renegotiation: RFC 5246 §7.4.1.1 lets a client ignore it. A server
+            // that insists is not worth waiting for.
+            if body.view_of() == b"\x00\x00\x00\x00" {
+                c.asked_again += 1
+                if c.asked_again > 4 { fail e12(.Protocol, "server keeps asking for renegotiation") }
+                continue()
+            }
+            fail e12(.Protocol, "unexpected handshake message after the handshake")
+        }
+        fail e12(.Protocol, "unexpected record type $rt")
+    }
+}
+
+/// Dials `ip:port`, runs the handshake against `host`, and returns the open connection.
+pub fn connect12(ip: str, port: u16, host: str, timeout_ms: u64, allow_no_ems: bool) -> Conn12 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Tls12Error } {
+    let now = std.sys.Clock.now()
+    let deadline = http.read_deadline(now, timeout_ms)
+    if deadline <= now { fail e12(.Timeout, "timed out") }
+    let v4 = match http.parse_ip(ip) {
+        Option.Some { value: http.Ip.V4 { addr } } => addr,
+        _ => fail e12(.Unsupported, "only IPv4 addresses are supported"),
+    }
+    let left = deadline - now
+    let to = Option.Some { value: std.os.Timespec { sec: (left / 1000000000).to_i64(), nsec: (left % 1000000000).to_i64() } }
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(v4), port), to)? } catch {
+        e => fail io_err("connect", e)
+    }
+    let roots = tls.TrustStore.system() catch { _ => {
+        std.sys.Net.close(move fd) ?? ()
+        fail e12(.Cert, "could not load the trusted root certificates")
+    } }
+    let c = Conn12.open(move fd, deadline)?
+    try {
+        c.handshake(host, roots, std.sys.Clock.wall(), allow_no_ems)?
+    } catch {
+        e => {
+            c.close()
+            fail e
+        }
+    }
+    c
+}

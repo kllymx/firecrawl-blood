@@ -10,7 +10,12 @@ usage:
   fcb map <url> [--limit N] [--search TEXT] [--public-only]
   fcb serve [--port 3002] [--allow-private]   POST /v2/scrape on 127.0.0.1
 
-Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried
+TLS options (any command): --ca-file FILE (repeatable; also FCB_CA_FILE=a.pem:b.pem) adds
+certificate authorities to the trusted ones, for servers that send an incomplete chain;
+--tls12-no-ems DOMAIN (repeatable; FCB_TLS12_NO_EMS=a.org,b.org) accepts TLS 1.2 without
+extended_master_secret from that domain and its subdomains.
+
+Pages this machine cannot get (bot checks, PDFs) are retried
 through Firecrawl cloud, as Firecrawl Local does. FIRECRAWL_CLOUD=off turns that off;
 FIRECRAWL_API_KEY uses your account instead of the keyless tier.
 "
@@ -29,6 +34,8 @@ priv struct Args {
     concurrency: u64 = 8
     out: str = ""
     ignore_robots: bool = false
+    tls12_no_ems: Vec<str> = []
+    ca_files: Vec<str> = []
     search: str = ""
     repeat: u64 = 1
     port: u16 = 3002
@@ -67,6 +74,8 @@ priv fn parse_args(argv: Vec<str>) -> Args {
         else if x == "--allow-private" { a.allow_private = true }
         else if x == "--entire-domain" { a.entire_domain = true }
         else if x == "--ignore-robots" { a.ignore_robots = true }
+        else if x == "--tls12-no-ems" && has_next { a.tls12_no_ems.push(next); i += 1 }
+        else if x == "--ca-file" && has_next { a.ca_files.push(next); i += 1 }
         else if x == "--json" { }
         else if (x == "--timeout") && has_next { a.timeout_ms = num_flag(mut a, x, next, MS_MAX); i += 1 }
         else if (x == "--limit" || x == "-l") && has_next { a.limit = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
@@ -231,20 +240,52 @@ priv fn run(a: Args) -> u8 needs { Web, std.sys.Stdio, std.sys.Fs, std.sys.Env, 
     2
 }
 
+/// Everything below the network policy: the client the command talks through.
+priv fn with_client(a: Args, allow_private: bool, no_ems: Vec<str>, extra: std.bytes.Bytes) -> u8
+    needs { http.HostLookup, std.sys.Host, std.tasks.Tasks } {
+    let cfg = client_config(allow_private)
+    let keychain = (std.os.env("FCB_KEYCHAIN") catch { _ => "" }) == "1"
+    provide { http.Client.Reactor(cfg), Direct } {
+        provide { Tls12Fallback(allow_private, no_ems) } {
+            if keychain || !(std.os.target() is .MacOs) { return run(a) }
+            provide { BuiltInRoots, ExtraRoots(extra, false), http.Client.Reactor(cfg), OrOuter } {
+                provide { Tls12Fallback(allow_private, no_ems) } { run(a) }
+            }
+        }
+    }
+}
+
+priv fn client_config(allow_private: bool) -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(allow_private)
+        .with_max_idle_per_host(64)
+}
+
 /// As in Local, private networks are open to the command line unless --public-only and closed to
 /// `serve` callers unless --allow-private; link-local and metadata addresses never open.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let argv = std.os.args()
         let a = parse_args(argv)
-        let cfg = http.ClientReactorConfig.default()
-            .with_allow_http(true)
-            .with_allow_private_ips(if a.cmd == "serve" { a.allow_private } else { !a.public_only })
-            .with_max_idle_per_host(64)
-        let keychain = (std.os.env("FCB_KEYCHAIN") catch { _ => "" }) == "1"
-        provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, http.Client.Reactor(cfg), Direct } {
-            if keychain || !(std.os.target() is .MacOs) { return run(a) }
-            provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter } { run(a) }
+        let allow_private = if a.cmd == "serve" { a.allow_private } else { !a.public_only }
+        let no_ems = a.tls12_no_ems.clone()
+        for h in (std.os.env("FCB_TLS12_NO_EMS") catch { _ => "" }).split(",") { if h.trim().len() > 0 { no_ems.push(h.trim().clone()) } }
+        for h in no_ems {
+            if !h.contains("/") && !h.contains(":") { continue }
+            std.sys.Stdio.eprintln("--tls12-no-ems (FCB_TLS12_NO_EMS) takes names such as example.org, not $h")
+            return 2
+        }
+        let ca_paths = a.ca_files.clone()
+        for p in split_ca_list(std.os.env("FCB_CA_FILE") catch { _ => "" }) { ca_paths.push(p.clone()) }
+        let extra = load_extra_ca(ca_paths) catch {
+            CaError { detail } => {
+                std.sys.Stdio.eprintln(detail)
+                return 2
+            }
+        }
+        provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, ExtraRoots(extra, (std.os.env("FCB_KEYCHAIN") catch { _ => "" }) == "1") } {
+            with_client(a, allow_private, no_ems, extra)
         }
     }
 }

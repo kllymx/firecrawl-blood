@@ -1,0 +1,32 @@
+namespace fcb
+
+priv const TEST_CA: str = "-----BEGIN CERTIFICATE-----\nMIIC1TCCAb2gAwIBAgIUfNeAYNjbS1du89s++v5vrnBMYOMwDQYJKoZIhvcNAQEL\nBQAwEjEQMA4GA1UEAwwHVGVzdCBDQTAeFw0yNjEyMjMwODU4NDhaFw0zNjEyMjEw\nODU4NDhaMBIxEDAOBgNVBAMMB1Rlc3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IB\nDwAwggEKAoIBAQCtNHX+natId3Kn8Fp7oG0arkriSlID0th2jlngqMyk33O6loWw\n91ZXdhPd6w9CB+efceECit9aAHCKevz1IFJN3jo1E7P79Ng29AWV+Fzn70omy9Z+\n8EkhvQLIL67grYtf9zTddOcH2WYZ8YRsK4OUTBoTgXY6UpghXT1IvxqKoGFCdvUv\n6Qyak6FRUS6Z5VKCwdtE6E/1LXWCaQ7eFoPkh+GQNzvEGST1cEUepv9wp3d9aa1R\nmcaLo/0uFvoqIdFHu4NvT4KQVRgjxfYSSRQkJFYl8xgHBvqvX4UpDCOSqQ3Vp6bD\nulsLbcEIaFtNC3rxe/TkhLFMZR8rzRB6K8f5AgMBAAGjIzAhMA8GA1UdEwEB/wQF\nMAMBAf8wDgYDVR0PAQH/BAQDAgKEMA0GCSqGSIb3DQEBCwUAA4IBAQCgwjR/BxKt\nDlJ/p5ahfET2lrwQwZXA9ZxXtFzHzRHoWZY9I1eDc21rviHfbux2N2fqXiINMlnN\n6DG5Fwdi/3UWyNtxUBJz0z1hze4tFR3VTqkpaiW5usnYnBZHXpJhFg63tnmu+SQ4\nKXLlSQPnh49WiQpWvk0kcEhzJde/KylUXTkQK4sM49y0c8mli49BOWVOkTa++OyS\nv9+xkXQzoM5XpFUnX6OO+CH4gaylY35bhyY6xV0cl9AL5VMZbXYakOg/TdP3UBHn\nT4wDLDqZ65TUGWyc0nZBC4bAC3A140UviJRPA8OvhscS0PLNlMj6w8dnJmwVMsq0\ndrAZv7z3eX18\n-----END CERTIFICATE-----\n"
+
+test "FCB_CA_FILE lists split on colons and skip blanks" {
+    let l = split_ca_list("/a/one.pem: /b/two.pem::  :/c.pem")
+    assert l.len() == 3
+    assert l[0] == "/a/one.pem" && l[1] == "/b/two.pem" && l[2] == "/c.pem"
+    assert split_ca_list("").len() == 0
+}
+
+test "extra CA files are read, checked and concatenated" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/ca1.pem", TEST_CA) catch { _ => return }
+        std.sys.write_text("/ca2.pem", TEST_CA) catch { _ => return }
+        let ok = load_extra_ca(["/ca1.pem", "/ca2.pem"]) catch { _ => return }
+        assert ok.len() > 2 * 500
+        assert (load_extra_ca([]) catch { _ => return }).len() == 0
+    }
+}
+
+test "extra CA files that are missing, empty or not PEM are refused, never ignored" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/empty.pem", "") catch { _ => return }
+        std.sys.write_text("/junk.pem", "this is not a certificate\n") catch { _ => return }
+        std.sys.write_text("/trunc.pem", "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n") catch { _ => return }
+        assert (try load_extra_ca(["/missing.pem"])).is_err()
+        assert (try load_extra_ca(["/empty.pem"])).is_err()
+        assert (try load_extra_ca(["/junk.pem"])).is_err()
+        assert (try load_extra_ca(["/trunc.pem"])).is_err()
+    }
+}

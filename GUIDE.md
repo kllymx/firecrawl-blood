@@ -50,11 +50,11 @@ The cloud request includes the full URL (including query parameters), Markdown f
 - `serve` listens on 127.0.0.1 only and has no client authentication. Don't expose it to the network. It refuses localhost and private network targets unless you pass `--allow-private`, and requests that come from a web page: an `Origin` or `Host` that is not this machine gets a 403.
 - On the command line, `scrape`, `crawl` and `map` can reach your LAN, as Local's do. `--public-only` turns that off.
 - Sitemaps are read only from the site being crawled, whoever names them: robots.txt, a redirect or a sitemap index.
-- **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA.
+- **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA. Without `FCB_KEYCHAIN=1`, a server that speaks only TLS 1.2 is checked against the list and `--ca-file`, not against the Keychain; that variable does not go together with `--ca-file`.
 
 ## Limits
 
-- **TLS 1.3 only.** TLS 1.2-only sites fail locally. Cloud fallback may help for `scrape` and `serve`.
+- **TLS 1.3 first, TLS 1.2 as a fallback** (see [TLS 1.2](#tls-12-and-extra-certificate-authorities)). Only ECDHE suites with AES-GCM or ChaCha20-Poly1305; servers that offer only CBC, RC4 or static-RSA suites still fail.
 - **Strict HTTP/1.1 parser.** Some servers' replies are rejected as malformed (`bad reply at byte N`). No HTTP/2 client.
 - **IPv4 only.**
 - **No JavaScript rendering, PDFs or Office files locally.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
@@ -75,11 +75,34 @@ sh install.sh --version 0.0.20          # about 230 MB in ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood pkg fetch     # the http package, pinned to v0.0.20 in package.lock
-blood test          # ok ... passed=22 failed=0
+blood test          # ok ... passed=35 failed=0
 blood build         # writes ./fcb (optimized; about 4 s on an M5 Max, 36 s on a 4-core VM)
 ```
 
 On a pre-Haswell x86-64 CPU, build with `BLOOD_CPU=generic blood build`.
+
+## TLS 1.2 and extra certificate authorities
+
+fcb tries TLS 1.3. If the server answers with `handshake_failure`, `protocol_version` or closes the connection on
+the hello (a reset does not count), the request is repeated on a new connection over TLS 1.2 (`tls12.blood`, `tls12_conn.blood`,
+`fetch12.blood`). Hosts that needed it are remembered for the run. Certificate errors never trigger it.
+
+- Suites: ECDHE-{RSA,ECDSA} with AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305; groups X25519, P-256, P-384.
+- Required: extended_master_secret and secure renegotiation (RFC 7627, RFC 5746). `--tls12-no-ems DOMAIN` (repeatable,
+  or `FCB_TLS12_NO_EMS=a.org,b.org`) accepts servers of that domain without extended_master_secret; the error names the host
+  when it is needed. fcb does no resumption, no renegotiation and no client certificates, which are what the attacks on the
+  plain master secret need.
+- Certificate chain, expiry, host name and the ServerKeyExchange signature are checked as for TLS 1.3
+  (`pkg/tls`). A `ServerHello.random` carrying the TLS 1.3 downgrade sentinel aborts, and the second
+  hello says it is a fallback (RFC 7507).
+- Pre-alpha, hand-written on top of Blood's primitives and **not audited**. `python3 tests/tls12_integration.py ./fcb`
+  runs against a local `openssl s_server`;
+  `python3 tests/tls12_hostile.py ./fcb` runs against a server written to misbehave.
+
+`--ca-file FILE` (repeatable) or `FCB_CA_FILE=a.pem:b.pem` adds certificate authorities to the trusted ones. Use
+it for servers that send an incomplete chain (a missing intermediate). The file may hold intermediates. Every certificate in it
+is trusted for every host, whatever happens to the one that signed it: keep the file short. A missing, empty
+or non-PEM file stops the run.
 
 ## Layout
 
@@ -92,6 +115,9 @@ On a pre-Haswell x86-64 CPU, build with `BLOOD_CPU=generic blood build`.
 | `html.blood` | HTML to markdown, main-content rules, metadata |
 | `crawl.blood` | robots.txt, sitemaps, `map`, the crawl worker pool |
 | `serve.blood` | `/v2/scrape` server |
+| `tls12.blood`, `tls12_conn.blood`, `fetch12.blood` | TLS 1.2 client and the HTTP request over it |
+| `roots_extra.blood` | `--ca-file` |
+| `tests/tls12_integration.py` | TLS 1.2 against `openssl s_server`, with a damaging proxy |
 | `tests/*_hostile.py` | sites, addresses and callers that misbehave, on loopback: `python3 tests/crawl_hostile.py ./fcb` |
 | `roots.blood` | Mozilla's CA certificates, generated by `tools/mkroots.py` |
 | `*_tests.blood` | unit tests |
