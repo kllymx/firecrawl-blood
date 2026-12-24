@@ -33,6 +33,31 @@ pub fn fetch(url: str, timeout_ms: u64) -> http.ClientResponse needs { Web } fai
     Web.send(request(url, timeout_ms), true)?
 }
 
+/// The body with any gzip undone; `None` when it is damaged, larger than
+/// `max` or coded some other way.
+pub fn plain_body(r: http.ClientResponse, max: u64) -> Option<Vec<u8>> {
+    let enc = std.text.lower((r.header("Content-Encoding") ?? "").trim())
+    let b = r.bytes()
+    if enc.len() == 0 || enc == "identity" || b.len == 0 { return .Some(r.bytes().to_vec()) }
+    if !enc.contains("gzip") {
+        // Servers write all sorts here ("none", "utf-8") over a body that is not coded at all.
+        let coded = enc.contains("br") || enc.contains("deflate") || enc.contains("zstd") || enc.contains("compress")
+        return if coded { .None } else { .Some(r.bytes().to_vec()) }
+    }
+    // Some say gzip and send the page as it is.
+    if b.len < 2 || b[0] != 0x1f || b[1] != 0x8b { return .Some(b.to_vec()) }
+    let raw = std.compress.gzip.decompress(b, max) catch { _ => return .None }
+    .Some(raw.view_of().to_vec())
+}
+
+/// `r` with `body` in place of its coded one.
+pub fn with_plain_body(r: http.ClientResponse, body: Vec<u8>) -> http.ClientResponse {
+    let out = http.ClientResponse { status: r.status, headers: r.headers.clone(), method: r.method, url: r.url.clone() }
+    out.headers.remove("Content-Encoding")
+    out.body = body.clone()
+    out
+}
+
 /// The body as text, gunzipped when the server sent gzip.
 pub fn body_text(r: http.ClientResponse) -> str {
     let enc = std.text.lower(r.header("Content-Encoding") ?? "")
