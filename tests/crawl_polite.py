@@ -69,6 +69,8 @@ class H(BaseHTTPRequestHandler):
                 self.send_response(302); self.send_header("Location", BASE2 + "/admin"); self.send_header("Content-Length", "0"); self.end_headers(); return
             if self.path == "/to-private":
                 self.send_response(302); self.send_header("Location", "/private/p"); self.send_header("Content-Length", "0"); self.end_headers(); return
+            if self.path == "/start-redirect":
+                self.send_response(302); self.send_header("Location", "/welcome"); self.send_header("Content-Length", "0"); self.end_headers(); return
             if self.path == "/forbid-html":
                 if "markdown" in (self.headers.get("Accept") or ""):
                     return self.send(403, "no", "text/plain")
@@ -147,6 +149,7 @@ SITE["/flaky-start"] = page("Flaky start", ["/flaky"])
 SITE["/flaky"] = page("Flaky", ["/flaky/child"])
 SITE["/flaky/child"] = page("Flaky child", [])
 SITE["/errors-start"] = page("Errors", ["/always-500"])
+SITE["/welcome"] = page("Welcome", ["/guide/a", "/news/x"])
 SITE["/"] = page("Home", ["/guide/a", "/guide/b", "/news/x", "/private/p"])
 
 print("URL filters, sitemaps and map")
@@ -368,6 +371,23 @@ for first, second in ((BASE, BASE + "/"), (BASE + "/", BASE)):
     roots = [x for x in recs if x.get("k") == "page" and x.get("url") in (BASE, BASE + "/")]
     check("--resume does not refetch the start page for a canonically equal URL", r2.returncode == 0 and len(roots) == 1 and "/" not in pages_only() and len(md_files(ds)) == 5 and all(f in md_files(ds) for f in files1), (first, second, r2.returncode, LOG, page_urls := [x.get("url") for x in recs if x.get("k") == "page"], r2.stderr[:200]))
 
+# the start page's redirect destination keeps its depth 0 exemption across fresh runs and --resume
+for label, fargs in (("--include-glob", ["--include-glob", "/guide/*"]), ("--exclude-glob", ["--exclude-glob", "/welcome", "--exclude-glob", "/news/*"])):
+    dr = tdir()
+    args = ["crawl", BASE + "/start-redirect", "--delay", "0", "--entire-domain", "--no-sitemap", *fargs, "--out", dr]
+    r1, _ = run(args + ["--limit", "1"])
+    files1 = md_files(dr)
+    LOG.clear()
+    r2, _ = run(args + ["--limit", "2", "--resume"])
+    out2 = r2.stdout
+    check(f"a start redirect destination is exempt from {label} when fresh and when resumed",
+          r1.returncode == 0 and len(files1) == 1 and "welcome" in files1[0]
+          and r2.returncode == 0 and "/start-redirect" not in pages_only() and "/welcome" not in pages_only()
+          and "/guide/a" in pages_only() and "/news/x" not in pages_only()
+          and len(md_files(dr)) == 2 and all(f in md_files(dr) for f in files1)
+          and "Welcome" in out2 and "Guide A" in out2 and "News X" not in out2,
+          (label, r1.returncode, files1, r2.returncode, pages_only(), md_files(dr), out2[:300], r2.stderr[:200]))
+
 # a tampered err record cannot smuggle a deeper URL past --max-depth 0
 outt = tdir()
 run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "1", "--max-depth", "0", "--out", outt])
@@ -380,6 +400,25 @@ with open(jpt, "a") as f:
 LOG.clear()
 r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "5", "--max-depth", "0", "--out", outt, "--resume"])
 check("tampered err records need a valid depth (and hops when at depth 0)", r.returncode == 0 and not any("/deep/" in p for p in LOG), (r.returncode, LOG, r.stderr[:200]))
+
+# the depth 0 filter exemption is not available to depth>0, missing hops, robots-disallowed or remote URLs
+outx = tdir()
+run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "1", "--include-glob", "/guide/*", "--out", outx])
+jpx = os.path.join(outx, ".fcb-crawl.jsonl")
+with open(jpx, "a") as f:
+    f.write(json.dumps({"k": "err", "url": BASE + "/news/x", "depth": 0, "hops": 0, "msg": "x"}) + "\n")
+    f.write(json.dumps({"k": "err", "url": BASE + "/news/y", "depth": 1, "hops": 0, "msg": "x"}) + "\n")
+    f.write(json.dumps({"k": "err", "url": BASE + "/private/p", "depth": 0, "hops": 1, "msg": "x"}) + "\n")
+    f.write(json.dumps({"k": "err", "url": BASE2 + "/other", "depth": 0, "hops": 1, "msg": "x"}) + "\n")
+    f.write(json.dumps({"k": "hop", "url": BASE + "/start-redirect", "to": BASE + "/news/x", "key": BASE + "/news/x", "depth": 0, "hops": 0}) + "\n")
+    f.write(json.dumps({"k": "err", "url": BASE + "/guide/a", "depth": 0, "hops": 1, "msg": "x"}) + "\n")
+LOG.clear()
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "5", "--include-glob", "/guide/*", "--out", outx, "--resume"])
+fetched_x = pages_only()
+check("tampered journal: depth 0 exemption only for in-scope, robots-allowed, valid-hop URLs",
+      r.returncode == 0 and "/guide/a" in fetched_x
+      and not any(x in fetched_x for x in ("/news/x", "/news/y", "/private/p", "/other")),
+      (r.returncode, fetched_x, r.stderr[:200]))
 
 # failed page is not marked done, and resume retries it and follows its links
 outf = tdir()

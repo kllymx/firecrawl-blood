@@ -937,15 +937,18 @@ pub fn valid_file_name(url: str, name: str) -> bool {
 }
 
 /// Whether a URL from the journal may be fetched: our site, our filters, robots.txt, and no
-/// deeper than max-depth. The start page (depth 0) is always looked at, filters aside.
-priv fn job_allowed(u: str, depth: u64, s: Site, start: str) -> bool {
+/// deeper than max-depth. The start page (depth 0) is always looked at, filters aside; so is a
+/// redirect destination it reached at depth 0 (with its redirect hops), as in a fresh crawl.
+priv fn job_allowed(u: str, depth: u64, hops: u64, s: Site, start: str) -> bool {
     if !(u.starts_with("http://") || u.starts_with("https://")) { return false }
+    if hops > HOPS_MAX { return false }
     let c = canonical(wire_url(u))
     if c.len() > 0 && c == canonical(wire_url(start)) {
         return robots_allowed(s.robots, filter_target(u))
     }
     if depth > s.o.max_depth { return false }
-    in_scope(u, s.host, s.path, s.prefix, s.o.entire_domain) && url_passes(c, s.o.include, s.o.exclude)
+    let filters_ok = (depth == 0 && hops >= 1) || url_passes(c, s.o.include, s.o.exclude)
+    in_scope(u, s.host, s.path, s.prefix, s.o.entire_domain) && filters_ok
         && robots_allowed(s.robots, filter_target(u))
 }
 
@@ -1039,14 +1042,16 @@ priv fn replay_journal(text: str, start: str, fp: str, s: Site) -> Replay {
             let url = jstr(v, "url")
             // The journal may have been edited: only a name and URL a crawl would use.
             let uk = key_of(url)
-            if valid_file_name(url, name) && uk.len() > 0 && (job_allowed(url, 0, s, start) || blocked_allowed(url, s, start)) {
+            let depth = jopt_u64(v, "depth") ?? 0
+            let hops = jopt_u64(v, "hops") ?? 0
+            if valid_file_name(url, name) && uk.len() > 0 && (job_allowed(url, depth, hops, s, start) || blocked_allowed(url, s, start)) {
                 r.names.insert(uk, name.clone())
                 r.max_file = std.num.max(r.max_file, file_number(name))
             }
         } else if k == "seed" {
             r.seeded = true
             for u in jlist(v, "keep") {
-                if !job_allowed(u, 1, s, start) || !level_ok(u, 1, 0, start) { continue }
+                if !job_allowed(u, 1, 0, s, start) || !level_ok(u, 1, 0, start) { continue }
                 let c = key_of(u)
                 if c.len() > 0 && r.visited.insert(c.clone()) { r.jobs.push(Job { url: c, depth: 1, seed: true }) }
             }
@@ -1060,7 +1065,7 @@ priv fn replay_journal(text: str, start: str, fp: str, s: Site) -> Replay {
             let name = jstr(v, "file")
             let .Some(depth) = jopt_u64(v, "depth") else { continue }
             let hops = jopt_u64(v, "hops") ?? 0
-            if !valid_file_name(url, name) || !job_allowed(url, depth, s, start) || !level_ok(url, depth, hops, start) { continue }
+            if !valid_file_name(url, name) || !job_allowed(url, depth, hops, s, start) || !level_ok(url, depth, hops, start) { continue }
             let uk = key_of(url)
             r.done.insert(uk.clone())
             r.visited.insert(uk.clone())
@@ -1072,7 +1077,7 @@ priv fn replay_journal(text: str, start: str, fp: str, s: Site) -> Replay {
                 if c.len() == 0 { continue }
                 if !blocked_allowed(u, s, start) { continue }
                 let _ = r.linked.insert(c.clone())
-                if r.visited.insert(c.clone()) && job_allowed(u, depth + 1, s, start) {
+                if r.visited.insert(c.clone()) && job_allowed(u, depth + 1, 0, s, start) {
                     r.jobs.push(Job { url: c, depth: depth + 1 })
                 }
             }
@@ -1087,10 +1092,10 @@ priv fn replay_journal(text: str, start: str, fp: str, s: Site) -> Replay {
             let key = jstr(v, "key")
             let .Some(depth) = jopt_u64(v, "depth") else { continue }
             let .Some(hops) = jopt_u64(v, "hops") else { continue }
-            if url.len() > 0 && job_allowed(url, depth, s, start) { r.done.insert(key_of(url)) }
+            if url.len() > 0 && job_allowed(url, depth, hops, s, start) { r.done.insert(key_of(url)) }
             if key.len() > 0 && blocked_allowed(key, s, start) { let _ = r.linked.insert(key_of(key)) }
             // An empty `to` is a redirect that led nowhere worth going.
-            if to.len() > 0 && job_allowed(to, depth, s, start) && level_ok(to, depth, hops, start) {
+            if to.len() > 0 && job_allowed(to, depth, hops, s, start) && level_ok(to, depth, hops, start) {
                 let c = key_of(to)
                 if c.len() > 0 && r.visited.insert(c.clone()) { r.jobs.push(Job { url: to, depth, hops }) }
             }
@@ -1099,7 +1104,8 @@ priv fn replay_journal(text: str, start: str, fp: str, s: Site) -> Replay {
             let to = jstr(v, "to")
             let key = jstr(v, "key")
             let .Some(depth) = jopt_u64(v, "depth") else { continue }
-            if url.len() > 0 && job_allowed(url, depth, s, start) { r.done.insert(key_of(url)) }
+            let hops = jopt_u64(v, "hops") ?? 0
+            if url.len() > 0 && job_allowed(url, depth, hops, s, start) { r.done.insert(key_of(url)) }
             if key.len() > 0 && blocked_allowed(key, s, start) { let _ = r.linked.insert(key_of(key)) }
             if to.len() > 0 && blocked_allowed(to, s, start) {
                 let c = key_of(to)
@@ -1110,7 +1116,7 @@ priv fn replay_journal(text: str, start: str, fp: str, s: Site) -> Replay {
             let url = jstr(v, "url")
             let .Some(depth) = jopt_u64(v, "depth") else { continue }
             let .Some(hops) = jopt_u64(v, "hops") else { continue }
-            if url.len() > 0 && job_allowed(url, depth, s, start) && level_ok(url, depth, hops, start) {
+            if url.len() > 0 && job_allowed(url, depth, hops, s, start) && level_ok(url, depth, hops, start) {
                 let c = key_of(url)
                 if c.len() > 0 && !r.done.contains(c.clone()) && r.visited.insert(c.clone()) {
                     r.jobs.push(Job { url, depth, hops })
@@ -1219,7 +1225,7 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
                     let known = f.names.lookup(key.clone()) ?? ""
                     if f.halted { "" } else if known.len() > 0 { known } else {
                         let fresh_name = file_name_for(pg.url.clone(), job.file_idx)
-                        jot(mut f, s, "{\"k\":\"file\",\"url\":${js(pg.url.clone())},\"file\":${js(fresh_name.clone())}}")
+                        jot(mut f, s, "{\"k\":\"file\",\"url\":${js(pg.url.clone())},\"file\":${js(fresh_name.clone())},\"depth\":${job.depth},\"hops\":${job.hops}}")
                         if f.halted { "" } else { f.names.insert(key, fresh_name.clone()); fresh_name.clone() }
                     }
                 }
@@ -1432,7 +1438,7 @@ priv fn crawl_from(start: str, o: CrawlOpts, journal: str) -> CrawlOutcome needs
         for j in prior.jobs {
             let jk = key_of(j.url.clone())
             if prior.done.contains(jk.clone()) { continue }
-            if !job_allowed(j.url, j.depth, s, start) || !level_ok(j.url, j.depth, j.hops, start) { continue }
+            if !job_allowed(j.url, j.depth, j.hops, s, start) || !level_ok(j.url, j.depth, j.hops, start) { continue }
             if j.seed && !prior.linked.contains(jk.clone()) {
                 if seeds >= queued_max {
                     let _ = f.visited.remove(jk)
