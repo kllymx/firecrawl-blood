@@ -893,9 +893,9 @@ priv fn js_list(vs: Vec<str>) -> str {
 
 /// Appends one line; false when it did not get there whole.
 priv fn journal_add(path: str, line: str) -> bool needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) catch { _ => return false }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) catch { std.sys.IoError { .. } => return false }
     let ok = true
-    std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n")) catch { _ => ok = false }
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n")) catch { std.sys.IoError { .. } => ok = false }
     std.sys.Fs.close(move fd) ?? ()
     ok
 }
@@ -981,28 +981,28 @@ priv struct Replay {
 }
 
 priv fn jstr(v: std.json.Value, key: str) -> str {
-    let x = v.get(key) catch { _ => return "" }
+    let x = v.get(key) catch { std.NotFound { .. } => return "" }
     x.as_str() ?? ""
 }
 
 priv fn jlist(v: std.json.Value, key: str) -> Vec<str> {
     let out: Vec<str> = []
-    let x = v.get(key) catch { _ => return out }
+    let x = v.get(key) catch { std.NotFound { .. } => return out }
     for i in 0..x.len() {
-        let e = x.at(i) catch { _ => continue }
+        let e = x.at(i) catch { std.NotFound { .. } => continue }
         out.push(e.as_str() ?? "")
     }
     out
 }
 
 priv fn jnum(v: std.json.Value, key: str) -> u64 {
-    let x = v.get(key) catch { _ => return 0 }
+    let x = v.get(key) catch { std.NotFound { .. } => return 0 }
     std.num.min(x.as_u64() ?? 0, 1_000_000_000)
 }
 
 /// A number a journal record must carry, or `.None` when it is missing or not one.
 priv fn jopt_u64(v: std.json.Value, key: str) -> Option<u64> {
-    let x = v.get(key) catch { _ => return .None }
+    let x = v.get(key) catch { std.NotFound { .. } => return .None }
     let .Some(n) = x.as_u64() else { return .None }
     if n > 1_000_000_000 { return .None }
     .Some(n)
@@ -1026,7 +1026,7 @@ priv fn replay_journal(text: str, start: str, fp: str, s: Site) -> Replay {
     let saved_depth0: Set<str> = []
     for line in text.split("\n") {
         if line.trim().len() == 0 { continue }
-        let v = std.json.Value.parse(line) catch { _ => continue }
+        let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
         if jstr(v, "k") != "page" { continue }
         let url = jstr(v, "url")
         let name = jstr(v, "file")
@@ -1040,7 +1040,7 @@ priv fn replay_journal(text: str, start: str, fp: str, s: Site) -> Replay {
     let first = true
     for line in text.split("\n") {
         if line.trim().len() == 0 { continue }
-        let v = std.json.Value.parse(line) catch { _ => continue }
+        let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
         let k = jstr(v, "k")
         if first {
             first = false
@@ -1376,7 +1376,7 @@ priv fn finish_wave(m: std.sync.Mutex<Frontier>, limit: u64) -> bool {
             let ju = f.jobs[ji].url.clone()
             if r.redirect.len() > 0 && r.hop_ok {
                 let k = key_of(r.redirect.clone())
-                let key = if k == key_of(ju.clone()) { "redirect ${r.redirect}" } else { k }
+                let key = if k == key_of(ju) { "redirect ${r.redirect}" } else { k }
                 if f.visited.insert(key) {
                     if r.hop_robots {
                         f.pending.push(Job { url: r.redirect.clone(), depth: jd, hops: jh + 1 })
@@ -1411,13 +1411,13 @@ pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.Ho
     if o.resume && !had { return CrawlOutcome { fatal: "nothing to resume: ${o.out} has no crawl journal" } }
     let held = std.sys.Fs.open(journal, std.sys.OpenHow.ReadWriteCreate) catch { e => return CrawlOutcome { fatal: "$journal: ${std.text.show(e)}" } }
     let free = true
-    std.sys.Fs.lock(held, .ExclusiveNonBlocking) catch { _ => free = false }
+    std.sys.Fs.lock(held, .ExclusiveNonBlocking) catch { std.sys.IoError { .. } => free = false }
     if !free {
         std.sys.Fs.close(move held) ?? ()
         return CrawlOutcome { fatal: "another crawl is writing to ${o.out}" }
     }
     if o.resume {
-        let size = std.sys.Fs.size(held) catch { _ => 0 }
+        let size = std.sys.Fs.size(held) catch { std.sys.IoError { .. } => 0 }
         if size == 0 {
             std.sys.Fs.close(move held) ?? ()
             return CrawlOutcome { fatal: "nothing to resume: ${o.out} has no crawl journal" }
@@ -1462,7 +1462,6 @@ priv fn crawl_from(start: str, o: CrawlOpts, journal: str) -> CrawlOutcome needs
     let prior_pages = prior.pages.clone()
     // How many sitemap addresses are queued in one run. Many may be dead, and `limit` counts pages.
     let queued_max = o.limit * 4
-    let spent: u64 = 0
     if resuming {
         // A resumed crawl: what was discovered stays known, and only what is not done is queued.
         f.visited = prior.visited.clone()
@@ -1499,7 +1498,6 @@ priv fn crawl_from(start: str, o: CrawlOpts, journal: str) -> CrawlOutcome needs
             let (sm, used) = sitemap_urls(origin, extra, sm_cap, delay_ms, |u: str| -> bool {
                 in_scope(u, s.host, s.path, s.prefix, o.entire_domain) && url_passes(canonical(u), o.include, o.exclude)
             }, o.retry_budget_ms)
-            spent = used
             f.retry_used_ms = used
             let (k0, b0) = sift(sm, s)
             keep = k0
