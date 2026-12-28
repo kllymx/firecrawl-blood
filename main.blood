@@ -27,7 +27,8 @@ everything else is literal, case does not matter, and the whole pattern must mat
 matched on the path and query (/guide/*, *.pdf), or on the whole URL when it starts with http
 (any case). Excludes always win; if there are includes, one must match. The start page of a crawl
 is always fetched. map lists URLs regardless of robots.txt by default, as 0.3.x did;
---respect-robots filters its list by robots.txt. Sitemaps are skipped with --no-sitemap.
+--respect-robots applies robots.txt to the start page, redirects and its list. Sitemaps are
+skipped with --no-sitemap.
 
 Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried
 through Firecrawl cloud, as Firecrawl Local does. FIRECRAWL_CLOUD=off turns that off;

@@ -121,3 +121,30 @@ test "a FirecrawlAgent group is not ours: it can only narrow what * allows" {
     assert !robots_allowed(r, "/")
     assert !robots_allowed(parse_robots("User-agent: *\nDisallow: /p\nUser-agent: FirecrawlAgent\nAllow: /\n"), "/p")
 }
+
+
+test "robots.txt with no User-agent applies to all, and a rule line without a colon is read" {
+    let no_agent = parse_robots("Disallow: /private\n")
+    assert !robots_allowed(no_agent, "/private/x")
+    assert robots_allowed(no_agent, "/ok")
+    assert parse_robots("Crawl-delay: 2\n").delay_ms == 2000
+    let no_colon = parse_robots("User-agent: *\nDisallow /private\n")
+    assert !robots_allowed(no_colon, "/private/x")
+    assert robots_allowed(no_colon, "/ok")
+}
+
+test "map default fetches the start page despite Disallow /; --respect-robots blocks it" {
+    let cfg = http.ClientStubConfig {
+        routes: [
+            page_route("/robots.txt", "User-agent: *\nDisallow: /\n"),
+            page_route("/", "<main><p>Home</p><a href=\"/ok\">ok</a></main>"),
+        ],
+        default_reply: .Some(.Ok { status: 404 }),
+    }
+    provide { Names, std.sys.Clock.Fixed, std.sys.MemFs, http.Client.Stub(cfg), Direct } {
+        let plain = map_site("https://e.com/", 10, "", MapOpts {})
+        assert plain.contains("https://e.com/") && plain.contains("https://e.com/ok")
+        let respect = map_site("https://e.com/", 10, "", MapOpts { respect_robots: true })
+        assert respect.len() == 0
+    }
+}

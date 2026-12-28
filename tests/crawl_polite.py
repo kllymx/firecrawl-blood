@@ -4,7 +4,7 @@ simultaneous connections, robots.txt (Disallow and Crawl-delay), and Retry-After
 HTTP date, cap and total budget).
 
     python3 tests/crawl_polite.py [path/to/fcb]"""
-import atexit, email.utils, gzip, os, subprocess, sys, threading, tempfile, shutil, time
+import atexit, email.utils, gzip, json, os, subprocess, sys, threading, tempfile, shutil, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 FCB = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.abspath("fcb")
@@ -66,6 +66,8 @@ class H(BaseHTTPRequestHandler):
             if self.path == "/desired/one": return self.send(200, page("Desired", []), "text/html")
             if self.path == "/go":
                 self.send_response(302); self.send_header("Location", BASE2 + "/admin"); self.send_header("Content-Length", "0"); self.end_headers(); return
+            if self.path == "/to-private":
+                self.send_response(302); self.send_header("Location", "/private/p"); self.send_header("Content-Length", "0"); self.end_headers(); return
             if self.path == "/forbid-html":
                 if "markdown" in (self.headers.get("Accept") or ""):
                     return self.send(403, "no", "text/plain")
@@ -168,6 +170,17 @@ r, _ = run(["map", BASE + "/", "--limit", "100", "--respect-robots"])
 check("map --respect-robots hides robots-disallowed URLs", "/private/p" not in r.stdout and "/guide/b" in r.stdout, r.stdout[:300])
 r, _ = run(["map", BASE + "/", "--limit", "100", "--ignore-robots", "--no-sitemap"])
 check("map --ignore-robots --no-sitemap does not ask for robots.txt or sitemaps", "/robots.txt" not in fetched() and "/sitemap.xml" not in fetched() and "/private/p" in r.stdout, fetched()[:5])
+CFG["robots"] = "User-agent: *\nDisallow: /\n"
+r, _ = run(["map", BASE + "/", "--limit", "100"])
+links = json.loads(r.stdout)["links"]
+check("map default fetches the start page and lists links despite Disallow: /", BASE + "/" in links and any(x.endswith("/guide/a") for x in links) and "/robots.txt" in fetched(), (links[:5], fetched()[:5]))
+r, _ = run(["map", BASE + "/", "--limit", "100", "--respect-robots"])
+check("map --respect-robots blocks the start page and lists nothing", json.loads(r.stdout)["links"] == [] and "/" not in fetched(), (r.stdout[:200], fetched()[:5]))
+CFG["robots"] = "User-agent: *\nDisallow: /private\n"
+r, _ = run(["map", BASE + "/to-private", "--limit", "10", "--no-sitemap"])
+check("map default follows a redirect to a robots-disallowed path", "/private/p" in r.stdout, r.stdout[:200])
+r, _ = run(["map", BASE + "/to-private", "--limit", "10", "--no-sitemap", "--respect-robots"])
+check("map --respect-robots checks a redirect destination against robots.txt", "/private/p" not in r.stdout, r.stdout[:200])
 r, _ = run(["map", BASE + "/", "--limit", "100", "--include-glob", "/guide/*"])
 check("map --include-glob filters the list", "/guide/a" in r.stdout and "/news/x" not in r.stdout and "/private/p" not in r.stdout, r.stdout[:300])
 r, _ = run(["map", BASE + "/", "--limit", "100", "--exclude-glob", "/guide/*"])
@@ -193,7 +206,9 @@ CFG["robots_redirect"] = ""
 for st in (500, 429):
     CFG["robots_status"] = st
     r, _ = run(["crawl", BASE + "/", "--delay", "0", "--limit", "2"])
-    check(f"robots.txt {st} denies the site instead of allowing everything", "/" not in pages_only() and '"total":0' in r.stdout, (fetched(), r.stdout[:200]))
+    check(f"robots.txt {st} denies the site instead of allowing everything", "/" not in pages_only() and '"total":0' in r.stdout and "/sitemap.xml" not in fetched(), (fetched(), r.stdout[:200]))
+    r, _ = run(["map", BASE + "/", "--limit", "10"])
+    check(f"robots.txt {st}: map asks for no sitemap and lists nothing", json.loads(r.stdout)["links"] == [] and "/sitemap.xml" not in fetched(), (fetched(), r.stdout[:200]))
 CFG["robots_status"] = 404
 r, _ = run(["crawl", BASE + "/", "--delay", "0", "--limit", "2"])
 check("robots.txt 404 allows everything", "/" in pages_only(), fetched()[:3])

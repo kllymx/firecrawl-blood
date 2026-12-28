@@ -503,9 +503,10 @@ priv fn map_wants(key: str, home: str, domain: str, seed_port: Option<u16>, need
     url_passes(key, mo.include, mo.exclude)
 }
 
-/// The start page of `map`, following redirects only within the site's domain and port, and
-/// obeying the robots.txt of each origin it touches. Status 0 when there is none.
-priv fn fetch_allowed(start: str, robots: Robots, ignore_robots: bool, domain: str, seed_port: Option<u16>, seed_origin: str) -> http.ClientResponse needs { Web, http.HostLookup } {
+/// The start page of `map`, following redirects only within the site's domain and port. With
+/// `obey_robots` (--respect-robots) the robots.txt of each origin it touches is obeyed too.
+/// Status 0 when there is none.
+priv fn fetch_allowed(start: str, robots: Robots, obey_robots: bool, domain: str, seed_port: Option<u16>, seed_origin: str) -> http.ClientResponse needs { Web, http.HostLookup } {
     let none = http.ClientResponse { status: 0 }
     let at = start.clone()
     let hops: u64 = 0
@@ -513,7 +514,7 @@ priv fn fetch_allowed(start: str, robots: Robots, ignore_robots: bool, domain: s
         let u = std.url.parse(at) catch { std.Malformed { .. } => return none }
         if u.scheme != "http" && u.scheme != "https" { return none }
         if site_domain(host_key(at)) != domain || url_port(at) != seed_port { return none }
-        if !ignore_robots {
+        if obey_robots {
             let origin = u.origin()
             let rbt = if origin == seed_origin { robots } else { load_robots(origin) }
             if !robots_allowed(rbt, filter_target(at)) { return none }
@@ -530,8 +531,9 @@ priv fn fetch_allowed(start: str, robots: Robots, ignore_robots: bool, domain: s
 }
 
 /// URLs from the site's sitemaps plus the links on the start page, subdomains included.
-/// robots.txt is obeyed for fetching the start page and sitemaps; whether its Disallow rules
-/// filter the listed URLs is opt-in (--respect-robots), so the default stays as in 0.3.x.
+/// robots.txt Disallow rules are opt-in (--respect-robots): by default map fetches the start page
+/// and lists its links and the sitemap URLs as 0.3.x did. An unreadable robots.txt (5xx, 429)
+/// denies the site, so no sitemap is asked for and there is nothing to list.
 pub fn map_site(start: str, limit: u64, search: str, mo: MapOpts) -> Vec<str> needs { Web, http.HostLookup, std.sys.Clock } {
     let seed = std.url.parse(start) catch { std.Malformed { .. } => return [] }
     let origin = seed.origin()
@@ -539,15 +541,17 @@ pub fn map_site(start: str, limit: u64, search: str, mo: MapOpts) -> Vec<str> ne
     let domain = site_domain(home)
     let seed_port = seed.port
     let robots = if mo.ignore_robots && mo.no_sitemap { Robots {} } else { load_robots(origin) }
+    if !mo.ignore_robots && robots.deny_all { return [] }
     let needle = std.text.lower(search)
     let candidates: Vec<str> = []
-    if !mo.no_sitemap {
+    if !mo.no_sitemap && !robots.deny_all {
         let (sm, _) = sitemap_urls(origin, robots.sitemaps, limit * 2, 0, |u: str| -> bool {
             map_wants(canonical(u), home, domain, seed_port, needle, robots, mo.clone())
         }, 30_000)
         for x in sm { candidates.push(x.clone()) }
     }
-    let r = fetch_allowed(start, robots, mo.ignore_robots, domain, seed_port, origin)
+    let obey_robots = mo.respect_robots && !mo.ignore_robots
+    let r = fetch_allowed(start, robots, obey_robots, domain, seed_port, origin)
     if r.is_ok() {
         let final_url = if r.url.len() > 0 { r.url.clone() } else { start.clone() }
         candidates.push(final_url.clone())
@@ -918,7 +922,7 @@ pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.Ho
     // A sitemap seed is one link deep, so depth 0 never follows one.
     let keep: Vec<str> = []
     let blocked: Vec<str> = []
-    if !o.no_sitemap && o.max_depth >= 1 {
+    if !o.no_sitemap && !s.robots.deny_all && o.max_depth >= 1 {
         let (sm, spent) = sitemap_urls(origin, extra, o.limit * 4, delay_ms, |u: str| -> bool {
             in_scope(u, s.host, s.path, s.prefix, o.entire_domain) && url_passes(canonical(u), o.include, o.exclude)
         }, o.retry_budget_ms)
