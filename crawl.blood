@@ -566,7 +566,7 @@ priv fn visit(job: Job, o: CrawlOpts, again: bool) -> Visit needs { Web, std.sys
 /// refused too, the first reply's error stands.
 priv fn visit_html(job: Job, o: CrawlOpts, first_status: u16) -> Visit needs { Web, std.sys.Clock } {
     let u = job.url.clone()
-    let r = fetch_page_html(u.clone(), 30_000, false) catch { _ => return Visit { error: "$u: HTTP ${first_status.to_u64()}" } }
+    let r = fetch_page_html(u.clone(), 30_000, false) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return Visit { error: "$u: HTTP ${first_status.to_u64()}" } }
     if r.status >= 400 { return Visit { error: "$u: HTTP ${first_status.to_u64()}" } }
     visit_reply(job, o, mut r, false, false)
 }
