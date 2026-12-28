@@ -1,0 +1,142 @@
+namespace fcb
+
+/// Feeds `Fetch.requestPaused` for a document or a script's request, and answers whether the
+/// request that goes out is under the command's own policy.
+priv fn paused(mut l: Load, kind: str, url: str) -> bool needs { std.sys.Clock } {
+    let v = std.json.Value.parse("{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"r\",\"frameId\":\"F\",\"resourceType\":\"$kind\",\"request\":{\"method\":\"GET\",\"url\":\"$url\",\"headers\":{}}}}") catch { std.json.Bad { .. } => return true }
+    l.event(v, true)
+    let n = l.waiting.len()
+    if n == 0 { return false }
+    l.waiting[n - 1].open
+}
+
+priv fn load_from(home: str) -> Load {
+    Load { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), given: Map.new(), home: home.clone(), frame: "F" }
+}
+
+priv fn accept_main(mut l: Load, url: str, follow: bool) needs { std.sys.Clock } {
+    // Stands in for the main request reaching `settle` with a normal page.
+    l.inflight += 1
+    let resp = http.ClientResponse { status: 200, url: url.clone() }
+    let r = Answer { request: "r", max: 0, main: true, turn: l.documents, response: .Some(resp) }
+    l.waiting = []
+    l.settle(r, follow)
+}
+
+test "a page's own private origin is open to it, and to nobody after it leaves" {
+    provide { std.sys.Host } {
+        let l = load_from("http://localhost:3000")
+        assert paused(mut l, "Document", "http://localhost:3000/")
+        assert paused(mut l, "XHR", "http://localhost:3000/api")
+        assert !paused(mut l, "XHR", "http://localhost:3001/api")
+        assert !paused(mut l, "XHR", "http://127.0.0.1:3000/api")
+        // While a move to a public page is in flight, the old page is still the page, so its
+        // own origin stays open; once the new document is accepted it is closed for good.
+        assert !paused(mut l, "Document", "https://example.org/")
+        assert paused(mut l, "XHR", "http://localhost:3000/api")
+        accept_main(mut l, "https://example.org/", true)
+        assert !paused(mut l, "XHR", "http://localhost:3000/secret")
+        assert !paused(mut l, "Document", "http://localhost:3000/")
+        assert !paused(mut l, "XHR", "http://localhost:3000/secret")
+        let p = load_from("")
+        assert !paused(mut p, "Document", "https://example.org/")
+        assert !paused(mut p, "XHR", "http://localhost/")
+    }
+}
+
+test "a move that fails gives the old page its own origin back" {
+    provide { std.sys.Host } {
+        let l = load_from("http://localhost:3000")
+        assert paused(mut l, "Document", "http://localhost:3000/")
+        accept_main(mut l, "http://localhost:3000/", true)
+        assert paused(mut l, "XHR", "http://localhost:3000/api/1")
+        l.waiting = []
+        // A script sends the page to another private origin that never answers.
+        assert !paused(mut l, "Document", "http://127.0.0.1:3001/dead")
+        l.inflight += 1
+        let bad = Answer { request: "r", max: 0, main: true, turn: l.documents, error: "connect: refused" }
+        l.waiting = []
+        l.settle(bad, true)
+        assert l.main is .Some(_)
+        // The old page is still there, so it can still ask its own origin.
+        assert paused(mut l, "XHR", "http://localhost:3000/api/2")
+    }
+}
+
+test "only names that no DNS answer can change count as private" {
+    for h in ["localhost", "LOCALHOST.", "a.localhost", "127.0.0.1", "192.168.1.1", "10.0.0.1", "[::1]", "::1"] { assert names_private_host(h) }
+    for h in ["example.org", "localhost.example.org", "notlocalhost", "8.8.8.8", ""] { assert !names_private_host(h) }
+}
+
+test "what is lent to requests never adds up to more than the page's limit" {
+    provide { std.sys.Host } {
+        let l = load_from("")
+        let jobs: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+        for i in 0..50 { let _ = paused(mut l, "XHR", "https://example.org/$i") }
+        l.dispatch(jobs, std.u64.MAX)
+        // Each request is lent up to JS_MAX_PART (32 MB): two fit in the page's 64 MB.
+        assert l.inflight == 2 && l.waiting.len() == 48
+        assert l.reserved <= JS_MAX_BYTES
+        l.bytes = JS_MAX_BYTES
+        l.inflight = 0
+        l.reserved = 0
+        l.dispatch(jobs, std.u64.MAX)
+        assert l.inflight == 0 && l.waiting.len() == 0
+        assert l.warn_bytes == 48
+        jobs.release()
+    }
+}
+
+test "one subresource may be lent its 32 MB share, but not more than the page's total" {
+    provide { std.sys.Host } {
+        let l = load_from("")
+        let jobs: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+        let _ = paused(mut l, "Script", "https://example.org/app.js")
+        l.dispatch(jobs, std.u64.MAX)
+        assert l.inflight == 1 && l.reserved == JS_MAX_PART
+        assert JS_MAX_PART == 33554432
+        jobs.release()
+    }
+}
+
+test "chromium is told not to upgrade HTTP pages to HTTPS" {
+    let args = browser_args("/x/chrome", "/tmp/d")
+    let joined = std.text.join(args, " ")
+    assert joined.contains("--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable")
+    for a in args { assert !a.contains("no-sandbox") }
+}
+
+test "why a browser would not start is said plainly" {
+    assert launch_problem("[1:FATAL:zygote_host_impl_linux.cc] No usable sandbox! try --no-sandbox", "/x/chrome").contains("AppArmor")
+    assert launch_problem("", "/x/chrome") == ""
+    for a in browser_args("/x/chrome", "/tmp/d") { assert !a.contains("no-sandbox") }
+}
+
+test "a move Chromium turns down gives the old page its home back" {
+    provide { std.sys.Host } {
+        let l = load_from("http://localhost:3000")
+        assert paused(mut l, "Document", "http://localhost:3000/")
+        accept_main(mut l, "http://localhost:3000/", true)
+        assert !paused(mut l, "Document", "https://example.org/")
+        accept_main(mut l, "https://example.org/", true)
+        assert l.home == ""
+        let id = l.next_id
+        let v = std.json.Value.parse("{\"id\":$id,\"error\":{\"message\":\"not taken\"}}") catch { std.json.Bad { .. } => return }
+        l.event(v, true)
+        assert l.main is .Some(_)
+        assert l.home == "http://localhost:3000"
+        assert paused(mut l, "XHR", "http://localhost:3000/api")
+    }
+}
+
+test "warnings met before a render fails are kept, and a page read while active says so" {
+    let l = load_from("")
+    l.warn_big = 1
+    l.warn_busy = true
+    let w = l.warnings()
+    assert w.len() == 2
+    assert w[0].contains("32 MB")
+    assert w[1].contains("still active")
+    let e = JsError { detail: "x" }
+    assert e.warnings.len() == 0
+}
