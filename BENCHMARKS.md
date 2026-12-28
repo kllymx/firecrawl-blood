@@ -43,7 +43,7 @@ The full crawl combines two batches of five runs per tool, with a 2,000-page lim
 
 Local handled more sites. A homepage counted if the response indicated success, wasn't flagged as blocked and contained more than 50 characters of Markdown after trimming. Only aggregate counts are included, not the third-party domain list or site responses. That sample isn't reproducible from this repository.
 
-These are different implementations, not a language benchmark. fcb uses a simpler HTML scanner, returns less metadata, and only supports TLS 1.3. Local can also render JavaScript and parse PDFs. See [limits](GUIDE.md#limits).
+These are different implementations, not a language benchmark. fcb uses a simpler HTML scanner, returns less metadata, and uses TLS 1.3 by default with TLS 1.2 opt-in (`--tls12`). Local can also render JavaScript and parse PDFs. See [limits](GUIDE.md#limits).
 
 ## Size and build
 

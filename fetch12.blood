@@ -423,10 +423,10 @@ pub fn origin_of(url: str) -> str {
 /// Whether `list` names `host` or a domain it belongs to. An address, or a name without dots, has
 /// to be that very host.
 pub fn names_host(list: Vec<str>, host: str) -> bool {
-    let h = std.text.lower(host)
+    let h = std.text.lower(bare_host(host))
     let address = !(http.parse_ip(h) is .None)
     for d in list {
-        let n = std.text.lower(d)
+        let n = std.text.lower(bare_host(d))
         if n.starts_with(".") { n = n[1..].clone() }
         if h == n || (!address && n.contains(".") && h.ends_with(".$n")) { return true }
     }
@@ -585,19 +585,37 @@ priv fn dial12_roots(addrs: Vec<str>, port: u16, host: str, deadline: u64, allow
     fail map_12(url, last)
 }
 
+/// Runs `attempt` with the inner roots; when it fails because the issuer is unknown, loads and
+/// tries the outer roots once, if there are any.
+pub fn with_outer_roots<T: ?Discard>(
+    inner: tls.TrustStore,
+    attempt: tls.TrustStore -> Result<T, http.ClientError> from { attempt },
+    outer_roots: () -> Option<tls.TrustStore> from { outer_roots },
+) -> Result<T, http.ClientError> {
+    match attempt(inner) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => {
+            if unknown_ca_error(e) {
+                match outer_roots() {
+                    .Some(outer) => attempt(outer),
+                    .None => .Err(e),
+                }
+            } else { .Err(e) }
+        },
+    }
+}
+
 priv fn dial12_pool(pool: view std.sync.Shared<std.sync.Mutex<PoolState>>, addrs: Vec<str>, port: u16, host: str, deadline: u64, allow_private: bool, allow_no_ems: bool, url: str) -> Conn12
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, OuterRoots } fails { http.ClientError } {
     let roots = pool_roots(pool) catch { e => fail map_12(url, e) }
-    match try dial12_roots(addrs, port, host, deadline, allow_private, allow_no_ems, roots, url) {
+    let got: Result<Conn12, http.ClientError> = with_outer_roots(
+        roots,
+        { r => try dial12_roots(addrs, port, host, deadline, allow_private, allow_no_ems, r, url) },
+        { => pool_outer_roots(pool) },
+    )
+    match got {
         .Ok(c) => c,
-        .Err(e) => {
-            if unknown_ca_error(e) {
-                match pool_outer_roots(pool) {
-                    .Some(outer) => dial12_roots(addrs, port, host, deadline, allow_private, allow_no_ems, outer, url)?,
-                    .None => fail e,
-                }
-            } else { fail e }
-        },
+        .Err(e) => fail e,
     }
 }
 

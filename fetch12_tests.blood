@@ -163,6 +163,62 @@ test "only an unknown certificate authority asks outer roots for a TLS 1.2 retry
     assert !unknown_ca_error(transport)
 }
 
+test "TLS 1.2 roots retry with outer roots after an unknown issuer" {
+    let inner = tls.TrustStore.new()
+    let outer = tls.TrustStore.from_pem(std.bytes.of_str(TEST_CA))?
+    let calls = std.cell.Cell.new<u64>(0)
+    let loads = std.cell.Cell.new<u64>(0)
+    let got: Result<str, http.ClientError> = with_outer_roots(
+        inner,
+        { store =>
+            calls.set(calls.get() + 1)
+            if store.len() == 1 {
+                Result.Ok("outer")
+            } else {
+                Result.Err(http.ClientError.Request { method: .Get, url: "https://e.test/", kind: .Tls { kind: .UnknownCa, detail: "unknown certificate authority (UnknownIssuer) at depth 1" } })
+            }
+        },
+        { =>
+            loads.set(loads.get() + 1)
+            Option.Some(outer.clone())
+        },
+    )
+    assert got is .Ok("outer")
+    assert calls.get() == 2 && loads.get() == 1
+
+    let calls2 = std.cell.Cell.new<u64>(0)
+    let loads2 = std.cell.Cell.new<u64>(0)
+    let expired: Result<str, http.ClientError> = with_outer_roots(
+        inner.clone(),
+        { _store =>
+            calls2.set(calls2.get() + 1)
+            Result.Err(http.ClientError.Request { method: .Get, url: "https://e.test/", kind: .Tls { kind: .Expired, detail: "Expired" } })
+        },
+        { =>
+            loads2.set(loads2.get() + 1)
+            Option.Some(outer.clone())
+        },
+    )
+    assert expired.is_err()
+    assert calls2.get() == 1 && loads2.get() == 0
+
+    let calls3 = std.cell.Cell.new<u64>(0)
+    let loads3 = std.cell.Cell.new<u64>(0)
+    let no_outer: Result<str, http.ClientError> = with_outer_roots(
+        inner,
+        { _store =>
+            calls3.set(calls3.get() + 1)
+            Result.Err(http.ClientError.Request { method: .Get, url: "https://e.test/", kind: .Tls { kind: .UnknownCa, detail: "UnknownIssuer" } })
+        },
+        { =>
+            loads3.set(loads3.get() + 1)
+            Option.None
+        },
+    )
+    assert no_outer.is_err()
+    assert calls3.get() == 1 && loads3.get() == 1
+}
+
 test "outer TLS 1.2 roots come from the enclosing TlsRoots provider, or nowhere" {
     provide { std.sys.TlsRoots.Test } {
         std.sys.TlsRoots.Test.set_pem(std.bytes.of_str(TEST_CA))

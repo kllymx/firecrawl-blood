@@ -214,6 +214,14 @@ priv fn push_ext(code: u16, body: [u8], mut out: std.bytes.Bytes) {
     out.push_bytes(body)
 }
 
+/// A host without URL brackets or a final dot, for SNI and name matching.
+priv fn bare_host(host: str) -> str {
+    let h = if host.len() > 2 && host.starts_with("[") && host.ends_with("]") {
+        host[1..(host.len() - 1)].clone()
+    } else { host.clone() }
+    if h.ends_with(".") && h.len() > 1 { h[..(h.len() - 1)].clone() } else { h }
+}
+
 /// The ClientHello handshake message, header included (RFC 5246 §7.4.1.2).
 pub fn client_hello12(random: [u8; 32], host: str) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
@@ -226,14 +234,15 @@ pub fn client_hello12(random: [u8; 32], host: str) -> std.bytes.Bytes {
     b.push_byte(1)
     b.push_byte(0)                                   // compression: null only
     let ex = std.bytes.Bytes.new()
-    // server_name is for names, without a final dot (RFC 6066 §3); an address goes without it.
-    if http.parse_ip(host) is .None {
-        let name = if host.ends_with(".") { host[..(host.len() - 1)].clone() } else { host.clone() }
+    // server_name is for names, without a final dot (RFC 6066 §3); an address, including a
+    // bracketed IPv6 literal, goes without it.
+    let hostname = bare_host(host)
+    if http.parse_ip(hostname) is .None {
         let sni = std.bytes.Bytes.new()
-        sni.push_u16_be((name.len() + 3).to_u16())
+        sni.push_u16_be((hostname.len() + 3).to_u16())
         sni.push_byte(0)
-        sni.push_u16_be(name.len().to_u16())
-        sni.push_str(name)
+        sni.push_u16_be(hostname.len().to_u16())
+        sni.push_str(hostname)
         push_ext(0x0000, sni.view_of(), mut ex)
     }
     push_ext(0x000a, b"\x00\x06\x00\x1d\x00\x17\x00\x18", mut ex)   // x25519, secp256r1, secp384r1

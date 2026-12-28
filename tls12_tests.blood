@@ -99,6 +99,23 @@ test "records that were tampered with, replayed or retyped do not open" {
     assert record12_open(s3, seq_key(32), seq_iv(1), 4, 23, c) is .None
 }
 
+priv fn hello_has_sni(ch: [u8]) -> bool {
+    let p: u64 = 4 + 2 + 32
+    p += 1 + ch[p].to_u64()
+    p += 2 + ((ch[p].to_u64() << 8) | ch[p + 1].to_u64())
+    p += 1 + ch[p].to_u64()
+    let el = (ch[p].to_u64() << 8) | ch[p + 1].to_u64()
+    p += 2
+    let end = p + el
+    while p + 4 <= end {
+        let t = (ch[p].to_u64() << 8) | ch[p + 1].to_u64()
+        let n = (ch[p + 2].to_u64() << 8) | ch[p + 3].to_u64()
+        if t == 0 { return true }
+        p += 4 + n
+    }
+    false
+}
+
 test "ClientHello offers only TLS 1.2 ECDHE-AEAD suites and the required extensions" {
     let rnd: [u8; 32] = [7; 32]
     let m = client_hello12(rnd, "www.example.test")
@@ -116,6 +133,15 @@ test "ClientHello offers only TLS 1.2 ECDHE-AEAD suites and the required extensi
     let n = ((b[39].to_u64() << 8) | b[40].to_u64())
     assert n == 14
     assert !std.enc.hex_str(b[41..(41 + n)]).contains("002f")
+    // A final dot is dropped; address literals (bracketed or not) get no server_name.
+    let dotted = client_hello12(rnd, "www.example.test.")
+    assert hello_has_sni(dotted.view_of())
+    assert std.enc.hex_str(dotted.view_of()).contains(std.enc.hex_str(std.bytes.of_str("www.example.test")))
+    assert !std.enc.hex_str(dotted.view_of()).contains(std.enc.hex_str(std.bytes.of_str("www.example.test.")))
+    assert !hello_has_sni(client_hello12(rnd, "127.0.0.1").view_of())
+    assert !hello_has_sni(client_hello12(rnd, "::1").view_of())
+    assert !hello_has_sni(client_hello12(rnd, "[::1]").view_of())
+    assert !hello_has_sni(client_hello12(rnd, "[2001:db8::1]").view_of())
 }
 
 priv fn sh_body(suite: u16, version: u16, ext: [u8]) -> Vec<u8> {
@@ -231,4 +257,10 @@ test "a host is excused from extended_master_secret by its own name or its domai
     assert names_host(["intranet"], "intranet")
     assert !names_host(["org"], "example.org")
     assert !names_host([], "example.org")
+    assert names_host(["example.org"], "example.org.")
+    assert names_host(["example.org."], "www.example.org.")
+    assert !names_host(["example.org"], "notexample.org.")
+    assert names_host(["::1"], "[::1]")
+    assert names_host(["[::1]"], "[::1]")
+    assert !names_host(["0.1"], "[::1]")
 }

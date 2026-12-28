@@ -4,7 +4,7 @@
 Loopback only. Needs the Python `cryptography` package. The server refuses TLS 1.3 and then speaks
 TLS 1.2 (ECDHE-RSA-AES128-GCM, X25519) with one deviation per case. Cases run in parallel.
 """
-import atexit, collections, concurrent.futures, datetime, hashlib, hmac, http.server, json, os, random, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.request
+import atexit, collections, concurrent.futures, datetime, hashlib, hmac, http.server, ipaddress, json, os, random, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.request
 from cryptography import x509
 from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
 from cryptography.hazmat.primitives import hashes, serialization
@@ -12,8 +12,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa, padding, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 D = tempfile.mkdtemp(prefix="fcb-tls12-"); atexit.register(shutil.rmtree, D, True)
-def _mk(cn, iss=None, ikey=None, ca=False, san=None):
-    k = rsa.generate_private_key(65537, 2048)
+def _mk(cn, iss=None, ikey=None, ca=False, san=None, key=None, ip=None):
+    k = key or rsa.generate_private_key(65537, 2048)
     s = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     now = datetime.datetime.now(datetime.timezone.utc)
     b = (x509.CertificateBuilder().subject_name(s).issuer_name(iss or s).public_key(k.public_key())
@@ -22,13 +22,17 @@ def _mk(cn, iss=None, ikey=None, ca=False, san=None):
          .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True))
     if not ca:
         b = b.add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False)
-        b = b.add_extension(x509.SubjectAlternativeName([x509.DNSName(x) for x in san]), False)
+        names = [x509.DNSName(x) for x in san]
+        if ip is not None: names.append(x509.IPAddress(ipaddress.ip_address(ip)))
+        b = b.add_extension(x509.SubjectAlternativeName(names), False)
     return k, b.sign(ikey or k, hashes.SHA256())
 cak, cac = _mk("Test CA", ca=True)
 lk, lc = _mk("localhost", cac.subject, cak, san=["localhost"])
+_, lc6 = _mk("localhost", cac.subject, cak, san=["localhost"], key=lk, ip="::1")
 CA = os.path.join(D, "ca.pem")
 open(CA, "wb").write(cac.public_bytes(serialization.Encoding.PEM))
 LEAF = lc.public_bytes(serialization.Encoding.DER)
+LEAF6 = lc6.public_bytes(serialization.Encoding.DER)
 
 def prf(secret, label, seed, n):
     s = label + seed; a = s; out = b""
@@ -138,9 +142,9 @@ GOOD = page("<h1>ahoy world</h1><p>" + "text for the round trip. " * 20 + "</p>"
 KBODY = "<h1>ahoy world</h1><p>" + "text for the round trip. " * 20 + "</p>"
 KEEP_GOOD = ("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\n\r\n%s" % (len(KBODY.encode()), KBODY)).encode()
 
-def serve(m, log=None, conns=None):
+def serve(m, log=None, conns=None, host="127.0.0.1"):
     """m: deviations; m['app'](conn) sends the response after the handshake. Returns the port."""
-    ls = socket.socket(); ls.bind(("127.0.0.1", 0)); ls.listen(64); port = ls.getsockname()[1]
+    ls = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET); ls.bind((host, 0)); ls.listen(64); port = ls.getsockname()[1]
     def one(c):
         k = Conn(c); c.settimeout(m.get("srv_timeout", 40))
         try:
@@ -291,6 +295,10 @@ def names():
             p += 4 + n
     a, b = {}, {}; run(serve(a)); p = serve(b); run(p, url=f"https://127.0.0.1:{p}/")
     check("a name is sent as server_name, an address is not", sni(a["hellos"][-1]) == b"localhost" and sni(b["hellos"][-1]) is None, (sni(a["hellos"][-1]), sni(b["hellos"][-1])))
+    c = {"certs": [LEAF6]}; q = serve(c, host="::1")
+    rc, out, err, _ = run(q, url=f"https://[::1]:{q}/")
+    got_sni = sni(c["hellos"][-1]) if c.get("hellos") else "no hello"
+    check("an IPv6 address in brackets gets no server_name", rc == 0 and "ahoy" in out and got_sni is None, (rc, out[:80], err, got_sni))
 def once():
     import ssl
     # A redirects once, over TLS 1.3, to a server that only has 1.2.
