@@ -38,7 +38,13 @@ A `429` or `503` reply is retried once per page after `Retry-After`, given in se
 
 A `robots.txt` 4xx response allows everything. A 429, a 5xx response, a network failure or a robots.txt that redirects to another host or port is treated as "do not crawl this site" rather than allowing everything; `crawl` and `map` then ask for no sitemaps, and `map` lists nothing. A sitemap 429/503 with `Retry-After` (seconds or HTTP date) is waited out once within the crawl's retry budget; otherwise that sitemap is skipped.
 
-`crawl` runs `--concurrency` workers (at most `--per-domain`). Each one fetches a page, converts it and queues its links, and pages come back in queue order. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses. Without `--out` it prints one JSON document with every page.
+### Output and resume
+
+`crawl` runs `--concurrency` workers (at most `--per-domain`). Each one fetches a page, converts it and queues its links, and pages come back in queue order. Without `--out` it prints one JSON document with every page.
+
+With `--out DIR`, each page is written atomically as it finishes as `0001-docs.firecrawl.dev_page.md`, with `url` and `title` front matter, the same names Local uses; the number follows the crawl's queue order, so running the same command again gives the same names. A journal, `.fcb-crawl.jsonl`, is kept beside the pages. Pages that fail are reported as errors, make the command exit `1` (the error detail goes to stderr), and are not marked done in the journal.
+
+`--resume` continues an interrupted crawl in the same directory, including one killed with `kill -9`: finished pages are not fetched again, failed pages are retried (and their links followed once they succeed), and new page numbers carry on after the old ones. Without `--resume`, running the same command in the same directory starts the crawl over, overwriting the journal and pages as before. Only one crawl may use a directory at a time: a second one is refused while the first holds the lock. The journal is checked against the start URL and every option that changes the result (`--max-depth`, `--entire-domain`, `--ignore-robots`, `--no-sitemap`, `--full-page`, `--include-glob`/`--exclude-glob`); a different crawl is refused. Addresses and file names in the journal are validated again on resume, so an edited journal cannot fetch outside the crawl's scope or name a file outside the output directory. An invalid start URL fails before creating the directory or journal.
 
 `map` lists subdomains too. The [Public Suffix List](https://publicsuffix.org/) decides where a site ends, as in Local: `docs.example.co.uk` belongs to `example.co.uk`, but `someone.github.io` and `another.github.io` are separate sites.
 

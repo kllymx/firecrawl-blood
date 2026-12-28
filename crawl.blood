@@ -616,6 +616,10 @@ pub struct CrawlOpts {
     pub exclude: Vec<str> = []
     /// Do not read sitemaps.
     pub no_sitemap: bool = false
+    /// Write each page into this directory as soon as it is done, with a journal beside it
+    /// that `resume` can continue after an interruption. Empty keeps the pages in memory.
+    pub out: str = ""
+    pub resume: bool = false
 }
 
 pub struct CrawlPage {
@@ -623,6 +627,8 @@ pub struct CrawlPage {
     pub title: str = ""
     pub markdown: str = ""
     pub json: str = ""
+    /// With `CrawlOpts.out`: the file the page was written to.
+    pub file: str = ""
     order: u64 = 0
 }
 
@@ -632,6 +638,12 @@ pub struct CrawlOutcome {
     pub robots_blocked: Vec<str> = []
     /// Something to tell the user, such as a robots.txt that raised the pause.
     pub notice: str = ""
+    /// Pages that were already done in the journal when this run started.
+    pub resumed: u64 = 0
+    /// Set when the crawl could not start (a bad journal, an unwritable directory).
+    pub fatal: str = ""
+    /// The crawl stopped because a page or the journal could not be written.
+    pub halted: bool = false
 }
 
 priv fn in_scope(u: str, seed_host: str, seed_path: str, prefix: str, entire: bool) -> bool {
@@ -649,6 +661,8 @@ priv struct Job {
     depth: u64 = 0
     /// Redirects in a row that led here.
     hops: u64 = 0
+    /// It comes from a sitemap.
+    seed: bool = false
 }
 
 priv const HOPS_MAX: u64 = 10
@@ -668,6 +682,14 @@ priv struct Frontier {
     retry_used_ms: u64 = 0
     /// When the next request may start (monotonic ns).
     next_ns: u64 = 0
+    /// Highest file number already in the journal (or 0 on a fresh crawl).
+    base_no: u64 = 0
+    /// Names given to pages in the journal: a retried page takes its old name.
+    names: Map<str, str>
+    /// The highest number of pages from earlier runs, which counts against the limit.
+    base: u64 = 0
+    /// A page or the journal could not be written: there is no point in fetching more.
+    halted: bool = false
 }
 
 /// What does not change during a crawl.
@@ -678,6 +700,7 @@ priv struct Site {
     robots: Robots
     o: CrawlOpts
     delay_ns: u64
+    journal: str
 }
 
 /// What fetching one job produced.
@@ -820,7 +843,7 @@ priv fn sift(links: Vec<str>, s: Site) -> (Vec<str>, Vec<str>) {
 /// Hands jobs to idle workers while the limit has room, and closes the channel once nothing is
 /// queued or running. A page that failed gives its place back.
 priv fn dispatch(mut f: Frontier, ch: std.sync.Channel<u64>, limit: u64) {
-    while f.sent < f.jobs.len() && f.pages.len() + f.active < limit {
+    while !f.halted && f.sent < f.jobs.len() && f.base + f.pages.len() + f.active < limit {
         let _ = ch.try_send(f.sent)
         f.sent += 1
         f.active += 1
@@ -828,29 +851,273 @@ priv fn dispatch(mut f: Frontier, ch: std.sync.Channel<u64>, limit: u64) {
     if f.active == 0 { ch.close() }
 }
 
+
+// ---------------------------------------------------------------- the journal
+
+priv const JOURNAL: str = ".fcb-crawl.jsonl"
+
+priv fn js(v: str) -> str { std.json.encode(v) }
+
+priv fn js_list(vs: Vec<str>) -> str {
+    let out = "["
+    for i in 0..vs.len() {
+        if i > 0 { out.push(",") }
+        out.push(js(vs[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// Appends one line; false when it did not get there whole.
+priv fn journal_add(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) catch { _ => return false }
+    let ok = true
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n")) catch { _ => ok = false }
+    std.sys.Fs.close(move fd) ?? ()
+    ok
+}
+
+/// Notes a line in the journal, when there is one. A crawl that cannot keep its journal stops:
+/// what it did from there on could not be resumed.
+priv fn jot(mut f: Frontier, s: Site, line: str) needs { std.sys.Fs } {
+    if s.journal.len() == 0 || f.halted { return }
+    if !journal_add(s.journal, line) {
+        f.halted = true
+        f.errors.push("cannot write ${s.journal}")
+    }
+}
+
+/// The same crawl is the same start page and the same rules about what to follow.
+priv fn fingerprint(start: str, o: CrawlOpts) -> str {
+    "${canonical(wire_url(start))}|${o.max_depth}|${o.entire_domain}|${o.ignore_robots}|${o.no_sitemap}|${o.main_only}|${o.want_json}|${o.retry_budget_ms}|${js_list(o.include)}|${js_list(o.exclude)}"
+}
+
+/// The text of a crawled page as a file: front matter, then the markdown.
+pub fn page_file_text(p: CrawlPage) -> str {
+    "---\nurl: ${std.json.encode(one_line(p.url))}\ntitle: ${std.json.encode(one_line(p.title))}\n---\n\n${p.markdown}\n"
+}
+
+/// The number a page file starts with.
+priv fn file_number(name: str) -> u64 {
+    let dash = name.find("-") ?? 0
+    if dash == 0 { return 0 }
+    let n = std.num.parse_u64(name[..dash]) catch { std.Overflow { .. } | std.Malformed { .. } => return 0 }
+    std.num.min(n, 1_000_000_000)
+}
+
+/// A file name that a crawl could have given this URL: only safe characters, no path.
+pub fn valid_file_name(url: str, name: str) -> bool {
+    if name.len() == 0 || name.len() > 200 || !name.ends_with(".md") || name.contains("/") || name.contains("\\") { return false }
+    let n = file_number(name)
+    if n == 0 { return false }
+    file_name_for(url, n - 1) == name
+}
+
+/// Whether a URL from the journal may be fetched: our site, our filters, robots.txt, and no
+/// deeper than max-depth. The start page (depth 0) is always looked at, filters aside.
+priv fn job_allowed(u: str, depth: u64, s: Site, start: str) -> bool {
+    if !(u.starts_with("http://") || u.starts_with("https://")) { return false }
+    let c = canonical(wire_url(u))
+    if c.len() > 0 && c == canonical(wire_url(start)) {
+        return robots_allowed(s.robots, filter_target(u))
+    }
+    if depth > s.o.max_depth { return false }
+    in_scope(u, s.host, s.path, s.prefix, s.o.entire_domain) && url_passes(c, s.o.include, s.o.exclude)
+        && robots_allowed(s.robots, filter_target(u))
+}
+
+priv fn blocked_allowed(u: str, s: Site, start: str) -> bool {
+    if !(u.starts_with("http://") || u.starts_with("https://")) { return false }
+    let c = canonical(wire_url(u))
+    if c.len() > 0 && c == canonical(wire_url(start)) { return true }
+    in_scope(u, s.host, s.path, s.prefix, s.o.entire_domain) && url_passes(c, s.o.include, s.o.exclude)
+}
+
+/// What a journal says: everything discovered, what is done, and what the finished pages were.
+priv struct Replay {
+    jobs: Vec<Job> = []
+    visited: Set<str>
+    done: Set<str>
+    /// Addresses that a page linked or redirected to, whether or not a sitemap had them first.
+    linked: Set<str>
+    pages: Vec<CrawlPage> = []
+    blocked: Vec<str> = []
+    names: Map<str, str>
+    max_file: u64 = 0
+    seeded: bool = false
+    fatal: str = ""
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    let x = v.get(key) catch { _ => return "" }
+    x.as_str() ?? ""
+}
+
+priv fn jlist(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let x = v.get(key) catch { _ => return out }
+    for i in 0..x.len() {
+        let e = x.at(i) catch { _ => continue }
+        out.push(e.as_str() ?? "")
+    }
+    out
+}
+
+priv fn jnum(v: std.json.Value, key: str) -> u64 {
+    let x = v.get(key) catch { _ => return 0 }
+    std.num.min(x.as_u64() ?? 0, 1_000_000_000)
+}
+
+priv fn replay_journal(text: str, start: str, fp: str, s: Site) -> Replay {
+    let r = Replay { visited: [], done: [], linked: [], names: Map.new() }
+    let first = true
+    for line in text.split("\n") {
+        if line.trim().len() == 0 { continue }
+        let v = std.json.Value.parse(line) catch { _ => continue }
+        let k = jstr(v, "k")
+        if first {
+            first = false
+            if k != "hdr" {
+                r.fatal = "the journal in this directory is damaged; use another --out directory"
+                return r
+            }
+            if jstr(v, "fp") != fp {
+                r.fatal = "the journal in this directory belongs to a different crawl (another start URL or other rules); use another --out directory"
+                return r
+            }
+            if canonical(wire_url(jstr(v, "start"))) != canonical(wire_url(start)) {
+                r.fatal = "the journal in this directory belongs to a different crawl (another start URL or other rules); use another --out directory"
+                return r
+            }
+            r.visited.insert(canonical(start))
+            r.jobs.push(Job { url: start.clone() })
+            continue
+        }
+        let depth = jnum(v, "depth")
+        if k == "file" {
+            let name = jstr(v, "file")
+            let url = jstr(v, "url")
+            // The journal may have been edited: only a name and URL a crawl would use.
+            if valid_file_name(url, name) && (job_allowed(url, 0, s, start) || blocked_allowed(url, s, start)) {
+                r.names.insert(url, name.clone())
+                r.max_file = std.num.max(r.max_file, file_number(name))
+            }
+        } else if k == "seed" {
+            r.seeded = true
+            for u in jlist(v, "keep") {
+                if !job_allowed(u, 1, s, start) { continue }
+                let c = canonical(u)
+                if c.len() > 0 && r.visited.insert(c.clone()) { r.jobs.push(Job { url: c, depth: 1, seed: true }) }
+            }
+            for u in jlist(v, "blk") {
+                if !blocked_allowed(u, s, start) { continue }
+                let c = canonical(u)
+                if c.len() > 0 && r.visited.insert(c.clone()) { r.blocked.push(c) }
+            }
+        } else if k == "page" {
+            let url = jstr(v, "url")
+            let name = jstr(v, "file")
+            if !valid_file_name(url, name) || !job_allowed(url, depth, s, start) { continue }
+            r.done.insert(url.clone())
+            r.visited.insert(canonical(url))
+            r.names.insert(url.clone(), name.clone())
+            r.max_file = std.num.max(r.max_file, file_number(name))
+            r.pages.push(CrawlPage { url: url.clone(), title: jstr(v, "title"), file: name })
+            for u in jlist(v, "keep") {
+                let c = canonical(u)
+                if c.len() == 0 { continue }
+                if !blocked_allowed(u, s, start) { continue }
+                let _ = r.linked.insert(c.clone())
+                if r.visited.insert(c.clone()) && job_allowed(u, depth + 1, s, start) {
+                    r.jobs.push(Job { url: c, depth: depth + 1 })
+                }
+            }
+            for u in jlist(v, "blk") {
+                if !blocked_allowed(u, s, start) { continue }
+                let c = canonical(u)
+                if c.len() > 0 && r.visited.insert(c.clone()) { r.blocked.push(c) }
+            }
+        } else if k == "hop" {
+            let url = jstr(v, "url")
+            let to = jstr(v, "to")
+            let key = jstr(v, "key")
+            let hops = jnum(v, "hops")
+            if url.len() > 0 && job_allowed(url, depth, s, start) { r.done.insert(url) }
+            if key.len() > 0 && blocked_allowed(key, s, start) { let _ = r.linked.insert(canonical(key)) }
+            // An empty `to` is a redirect that led nowhere worth going.
+            if to.len() > 0 && job_allowed(to, depth, s, start) {
+                let c = canonical(to)
+                if c.len() > 0 && r.visited.insert(c.clone()) { r.jobs.push(Job { url: to, depth, hops }) }
+            }
+        } else if k == "hopblk" {
+            let url = jstr(v, "url")
+            let to = jstr(v, "to")
+            let key = jstr(v, "key")
+            if url.len() > 0 && job_allowed(url, depth, s, start) { r.done.insert(url) }
+            if key.len() > 0 && blocked_allowed(key, s, start) { let _ = r.linked.insert(canonical(key)) }
+            if to.len() > 0 && blocked_allowed(to, s, start) {
+                let c = canonical(to)
+                if c.len() > 0 && r.visited.insert(c.clone()) { r.blocked.push(c) }
+            }
+        } else if k == "err" {
+            // A page that failed is NOT done: keep its job so --resume tries it again.
+            let url = jstr(v, "url")
+            if url.len() > 0 && job_allowed(url, depth, s, start) {
+                let c = canonical(url)
+                if c.len() > 0 && !r.done.contains(url) && r.visited.insert(c.clone()) {
+                    r.jobs.push(Job { url, depth, hops: jnum(v, "hops") })
+                }
+            }
+        }
+    }
+    if first { r.fatal = "the journal in this directory is damaged; use another --out directory" }
+    r
+}
+
 /// Waits until the next request to the site may start: at least `delay_ns` after the one before.
 /// A pause that the site asked for meanwhile counts too.
 priv fn take_turn(m: std.sync.Mutex<Frontier>, delay_ns: u64) needs { std.sys.Clock } {
     loop {
         let wait = m.with { mut f =>
-            let now = std.sys.Clock.now()
-            if f.next_ns <= now { f.next_ns = now + delay_ns; 0 } else { f.next_ns - now }
+            if f.halted { 0 } else {
+                let now = std.sys.Clock.now()
+                if f.next_ns <= now { f.next_ns = now + delay_ns; 0 } else { f.next_ns - now }
+            }
         }
         if wait == 0 { return }
-        pause_ns(wait)
+        // Short steps so a worker asleep here stops soon after a halt.
+        pause_ns(std.num.min(wait, 100_000_000))
     }
 }
 
-priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web, std.sys.Clock } {
+priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web, std.sys.Clock, std.sys.Fs } {
     loop {
         let i = ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+        // After a failed write, what was already handed out is dropped unfetched.
+        let halted = m.with { mut f =>
+            if f.halted {
+                f.active -= 1
+                if f.active == 0 { ch.close() }
+            }
+            f.halted
+        }
+        if halted { continue }
         let job = m.with { mut f => f.jobs[i].clone() }
         take_turn(m, s.delay_ns)
+        // A halt while this worker slept means no request from here.
+        let stalled = m.with { mut f =>
+            if f.halted {
+                f.active -= 1
+                if f.active == 0 { ch.close() }
+            }
+            f.halted
+        }
+        if stalled { continue }
         let v = visit(job, s.o, true)
         if v.retry {
             let wait_ms = v.retry_ms
             let go = m.with { mut f =>
-                if f.retry_used_ms + wait_ms > s.o.retry_budget_ms { false } else {
+                if f.halted || f.retry_used_ms + wait_ms > s.o.retry_budget_ms { false } else {
                     f.retry_used_ms += wait_ms
                     let until = std.sys.Clock.now() + wait_ms * 1_000_000
                     if until > f.next_ns { f.next_ns = until }
@@ -861,6 +1128,14 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
                 v = Visit { error: v.error }
             } else {
                 take_turn(m, s.delay_ns)
+                let stopped = m.with { mut f =>
+                    if f.halted {
+                        f.active -= 1
+                        if f.active == 0 { ch.close() }
+                    }
+                    f.halted
+                }
+                if stopped { continue }
                 v = visit(job, s.o, false)
             }
         }
@@ -882,59 +1157,215 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
         let hop_ok = v.redirect.len() > 0 && in_scope(v.redirect, s.host, s.path, s.prefix, s.o.entire_domain)
             // Depth 0 is the start page, wherever it has moved to: the filters are not for it.
             && (job.depth == 0 || url_passes(canonical(v.redirect), s.o.include, s.o.exclude))
-        m.with { mut f =>
-            f.active -= 1
-            if v.error.len() > 0 { f.errors.push(v.error.clone()) }
-            if hop_ok {
-                let k = canonical(v.redirect)
-                let key = if k == canonical(job.url) { "redirect ${v.redirect}" } else { k }
-                if f.visited.insert(key) {
-                    if robots_allowed(s.robots, filter_target(v.redirect)) { f.jobs.push(Job { url: v.redirect.clone(), depth: job.depth, hops: job.hops + 1 }) } else { f.blocked.push(v.redirect.clone()) }
+        // With an output directory the page is written now, under its deterministic number.
+        let write_failed = false
+        let written = v.page.clone()
+        if written is .Some(p0) {
+            let pg = p0.clone()
+            if s.journal.len() > 0 {
+                let name = m.with { mut f =>
+                    let known = f.names.lookup(pg.url.clone()) ?? ""
+                    if f.halted { "" } else if known.len() > 0 { known } else {
+                        // The number follows the job's place in the queue, so the same crawl
+                        // gives the same names from one run to the next.
+                        let fresh_name = file_name_for(pg.url.clone(), f.base_no + i)
+                        jot(mut f, s, "{\"k\":\"file\",\"url\":${js(pg.url.clone())},\"file\":${js(fresh_name.clone())}}")
+                        if f.halted { "" } else { f.names.insert(pg.url.clone(), fresh_name.clone()); fresh_name.clone() }
+                    }
+                }
+                if name.len() == 0 {
+                    m.with { mut f =>
+                        f.active -= 1
+                        if f.active == 0 { ch.close() }
+                    }
+                    continue
+                }
+                let ok = true
+                let problem = ""
+                std.sys.Fs.write_atomic("${s.o.out}/$name", std.bytes.of_str(page_file_text(pg.clone()))) catch { e => {
+                    ok = false
+                    problem = std.text.show(e)
+                } }
+                if !ok {
+                    write_failed = true
+                    written = .None
+                    v = Visit { error: "${job.url}: cannot write ${s.o.out}/$name: $problem" }
+                } else {
+                    let q = pg.clone()
+                    q.file = name
+                    q.markdown = ""
+                    q.json = ""
+                    written = .Some(q)
                 }
             }
-            if v.page is .Some(p) {
+        }
+        m.with { mut f =>
+            f.active -= 1
+            if v.error.len() > 0 {
+                f.errors.push(v.error.clone())
+                // A page that could not be written is not done: --resume tries it again.
+                if !write_failed {
+                    jot(mut f, s, "{\"k\":\"err\",\"url\":${js(job.url)},\"depth\":${job.depth},\"hops\":${job.hops},\"msg\":${js(v.error)}}")
+                }
+            }
+            if v.redirect.len() > 0 {
+                if hop_ok {
+                    let k = canonical(v.redirect)
+                    let key = if k == canonical(job.url) { "redirect ${v.redirect}" } else { k }
+                    if f.visited.insert(key.clone()) {
+                        if robots_allowed(s.robots, filter_target(v.redirect)) {
+                            f.jobs.push(Job { url: v.redirect.clone(), depth: job.depth, hops: job.hops + 1 })
+                            jot(mut f, s, "{\"k\":\"hop\",\"url\":${js(job.url)},\"to\":${js(v.redirect)},\"key\":${js(key)},\"depth\":${job.depth},\"hops\":${job.hops + 1}}")
+                        } else {
+                            f.blocked.push(v.redirect.clone())
+                            jot(mut f, s, "{\"k\":\"hopblk\",\"url\":${js(job.url)},\"to\":${js(v.redirect)},\"key\":${js(key)},\"depth\":${job.depth}}")
+                        }
+                    } else {
+                        jot(mut f, s, "{\"k\":\"hop\",\"url\":${js(job.url)},\"to\":\"\",\"key\":\"\",\"depth\":0,\"hops\":0}")
+                    }
+                } else {
+                    jot(mut f, s, "{\"k\":\"hop\",\"url\":${js(job.url)},\"to\":\"\",\"key\":\"\",\"depth\":0,\"hops\":0}")
+                }
+            }
+            if written is .Some(p) {
                 let q = p.clone()
                 q.order = i
                 f.pages.push(q)
+                jot(mut f, s, "{\"k\":\"page\",\"url\":${js(job.url)},\"depth\":${job.depth},\"title\":${js(p.title)},\"file\":${js(p.file)},\"keep\":${js_list(keep)},\"blk\":${js_list(blocked)}}")
             }
-            for k in keep { if f.visited.insert(k.clone()) { f.jobs.push(Job { url: k.clone(), depth: job.depth + 1 }) } }
+            for k in keep { if f.visited.insert(k.clone()) { f.jobs.push(Job { url: k.clone(), depth: job.depth + 1, hops: 0 }) } }
             for k in blocked { if f.visited.insert(k.clone()) { f.blocked.push(k.clone()) } }
+            if write_failed { f.halted = true }
             dispatch(mut f, ch, s.o.limit)
         }
     }
 }
 
-/// Crawls from `start` with `o.concurrency` workers. Each one fetches a page, converts it on its
-/// own thread and queues the links it finds. Pages come back in the order they were queued.
-pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.HostLookup, std.tasks.Tasks, std.sys.Clock } {
+/// Crawls from `start` with up to `o.concurrency` workers (and no more than `o.per_domain`). Each
+/// one fetches a page, converts it on its own thread and queues the links it finds. Pages come
+/// back in the order they were queued.
+pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    if o.out.len() == 0 { return crawl_from(start, o, "") }
+    let parsed = std.url.parse(start) catch { std.Malformed { .. } => return CrawlOutcome { fatal: "bad url $start" } }
+    if parsed.scheme != "http" && parsed.scheme != "https" { return CrawlOutcome { fatal: "bad url $start" } }
+    // One crawl at a time in a directory, checked before the first request. The lock goes with
+    // the descriptor, so a crawl that was killed leaves none behind.
+    let journal = "${o.out}/$JOURNAL"
+    std.sys.Fs.make_dir_all(o.out) catch { e => return CrawlOutcome { fatal: "${o.out}: ${std.text.show(e)}" } }
+    let had = std.sys.Fs.exists(journal) ?? false
+    if o.resume && !had { return CrawlOutcome { fatal: "nothing to resume: ${o.out} has no crawl journal" } }
+    let held = std.sys.Fs.open(journal, std.sys.OpenHow.ReadWriteCreate) catch { e => return CrawlOutcome { fatal: "$journal: ${std.text.show(e)}" } }
+    let free = true
+    std.sys.Fs.lock(held, .ExclusiveNonBlocking) catch { _ => free = false }
+    if !free {
+        std.sys.Fs.close(move held) ?? ()
+        return CrawlOutcome { fatal: "another crawl is writing to ${o.out}" }
+    }
+    if o.resume {
+        let size = std.sys.Fs.size(held) catch { _ => 0 }
+        if size == 0 {
+            std.sys.Fs.close(move held) ?? ()
+            return CrawlOutcome { fatal: "nothing to resume: ${o.out} has no crawl journal" }
+        }
+    } else {
+        std.sys.Fs.truncate(held, 0) catch { e => {
+            std.sys.Fs.close(move held) ?? ()
+            return CrawlOutcome { fatal: "cannot write $journal: ${std.text.show(e)}" }
+        } }
+    }
+    let out = crawl_from(start, o, journal)
+    std.sys.Fs.close(move held) ?? ()
+    out
+}
+
+priv fn crawl_from(start: str, o: CrawlOpts, journal: str) -> CrawlOutcome needs { Web, http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let seed = std.url.parse(start) catch { std.Malformed { .. } => return CrawlOutcome { errors: ["bad url $start"] } }
+    if seed.scheme != "http" && seed.scheme != "https" { return CrawlOutcome { errors: ["bad url $start"] } }
     let origin = seed.origin()
     let robots = if o.ignore_robots { Robots {} } else { load_robots(origin) }
     let extra = robots.sitemaps.clone()
     // robots.txt can ask for a longer pause than the caller did, up to 30 s.
     let delay_ms = std.num.max(o.delay_ms, robots.delay_ms)
     let notice = if delay_ms > o.delay_ms { "robots.txt asks for a $delay_ms ms pause between requests; using it" } else { "" }
-    let s = Site { host: host_authority(start), path: seed.path.clone(), prefix: scope_prefix(seed.path), robots, o: o.clone(), delay_ns: delay_ms * 1_000_000 }
-    let f = Frontier { raw: [], visited: [] }
-    f.visited.insert(canonical(start))
-    // The start page is asked about like any other.
-    if robots_allowed(s.robots, filter_target(start)) { f.jobs.push(Job { url: start.clone() }) } else { f.blocked.push(start.clone()) }
-    // A sitemap seed is one link deep, so depth 0 never follows one.
-    let keep: Vec<str> = []
-    let blocked: Vec<str> = []
-    if !o.no_sitemap && !s.robots.deny_all && o.max_depth >= 1 {
-        let (sm, spent) = sitemap_urls(origin, extra, o.limit * 4, delay_ms, |u: str| -> bool {
-            in_scope(u, s.host, s.path, s.prefix, o.entire_domain) && url_passes(canonical(u), o.include, o.exclude)
-        }, o.retry_budget_ms)
-        f.retry_used_ms = spent
-        let (k0, b0) = sift(sm, s)
-        keep = k0
-        blocked = b0
+    let s = Site { host: host_authority(start), path: seed.path.clone(), prefix: scope_prefix(seed.path), robots, o: o.clone(), delay_ns: delay_ms * 1_000_000, journal: journal.clone() }
+    let f = Frontier { raw: [], visited: [], names: Map.new() }
+    let prior = Replay { visited: [], done: [], linked: [], names: Map.new() }
+    let resuming = false
+    if journal.len() > 0 {
+        let past = std.sys.Fs.read(journal) catch { e => return CrawlOutcome { fatal: "cannot read $journal: ${std.text.show(e)}" } }
+        if past.len() > 0 {
+            resuming = true
+            // A crash can cut the last line anywhere, inside a character too. End it, so that
+            // what is added now starts on a line of its own.
+            if past[past.len() - 1] != 10 && !journal_add(journal, "") { return CrawlOutcome { fatal: "cannot write $journal" } }
+            let fp = fingerprint(start, o)
+            prior = replay_journal(std.text.from_utf8_lossy(past.view_of()), start, fp, s)
+            if prior.fatal.len() > 0 { return CrawlOutcome { fatal: prior.fatal.clone() } }
+        }
     }
-    // The pages take turns after the sitemaps, not on top of them.
-    f.next_ns = std.sys.Clock.now() + delay_ms * 1_000_000
-    for k in keep { if f.visited.insert(k.clone()) { f.jobs.push(Job { url: k.clone(), depth: 1 }) } }
-    for k in blocked { if f.visited.insert(k.clone()) { f.blocked.push(k.clone()) } }
+    let resumed_n = prior.pages.len()
+    let prior_pages = prior.pages.clone()
+    // How many sitemap addresses are queued in one run. Many may be dead, and `limit` counts pages.
+    let queued_max = o.limit * 4
+    let spent: u64 = 0
+    if resuming {
+        // A resumed crawl: what was discovered stays known, and only what is not done is queued.
+        f.visited = prior.visited.clone()
+        f.base = resumed_n
+        f.base_no = prior.max_file
+        f.names = prior.names.clone()
+        f.retry_used_ms = 0
+        // The journal is a file anybody may have edited: its addresses pass the same rules again.
+        let seeds: u64 = 0
+        for j in prior.jobs {
+            if prior.done.contains(j.url) { continue }
+            if !job_allowed(j.url, j.depth, s, start) { continue }
+            if j.seed && !prior.linked.contains(j.url) {
+                if seeds >= queued_max {
+                    let _ = f.visited.remove(canonical(j.url))
+                    continue
+                }
+                seeds += 1
+            }
+            f.jobs.push(j.clone())
+        }
+        for b in prior.blocked { f.blocked.push(b.clone()) }
+        f.next_ns = std.sys.Clock.now()
+    } else {
+        f.visited.insert(canonical(start))
+        // The start page is asked about like any other.
+        if robots_allowed(s.robots, filter_target(start)) { f.jobs.push(Job { url: start.clone() }) } else { f.blocked.push(start.clone()) }
+        // A sitemap seed is one link deep, so depth 0 never follows one.
+        let keep: Vec<str> = []
+        let blocked: Vec<str> = []
+        if !o.no_sitemap && !s.robots.deny_all && o.max_depth >= 1 {
+            let sm_cap = if journal.len() > 0 { std.num.max(queued_max, 20_000) } else { queued_max }
+            let (sm, used) = sitemap_urls(origin, extra, sm_cap, delay_ms, |u: str| -> bool {
+                in_scope(u, s.host, s.path, s.prefix, o.entire_domain) && url_passes(canonical(u), o.include, o.exclude)
+            }, o.retry_budget_ms)
+            spent = used
+            f.retry_used_ms = used
+            let (k0, b0) = sift(sm, s)
+            keep = k0
+            blocked = b0
+        }
+        if journal.len() > 0 {
+            // In one go: a header without its sitemap addresses would pass for a crawl that has none.
+            let line = "{\"k\":\"hdr\",\"v\":1,\"start\":${js(start)},\"fp\":${js(fingerprint(start, o))}}\n{\"k\":\"seed\",\"keep\":${js_list(keep)},\"blk\":${js_list(blocked)}}"
+            if !journal_add(journal, line) { return CrawlOutcome { fatal: "cannot write $journal" } }
+        }
+        let n: u64 = 0
+        for k in keep {
+            if n >= queued_max { break }
+            if f.visited.insert(k.clone()) {
+                f.jobs.push(Job { url: k.clone(), depth: 1 })
+                n += 1
+            }
+        }
+        for k in blocked { if f.visited.insert(k.clone()) { f.blocked.push(k.clone()) } }
+        // The pages take turns after the sitemaps, not on top of them.
+        f.next_ns = std.sys.Clock.now() + delay_ms * 1_000_000
+    }
     let ch: std.sync.Channel<u64> = std.sync.Channel.unbounded()
     dispatch(mut f, ch, o.limit)
     let m = std.sync.Mutex.new(f)
@@ -948,7 +1379,10 @@ pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.Ho
     ch.release()
     let done = std.sync.Mutex.into_inner(move m)
     done.pages.sort_unstable_by(|a, b| a.order.cmp(b.order))
-    CrawlOutcome { pages: done.pages, errors: done.errors, robots_blocked: done.blocked, notice }
+    let all: Vec<CrawlPage> = []
+    for p in prior_pages { all.push(p.clone()) }
+    for p in done.pages { all.push(p.clone()) }
+    CrawlOutcome { pages: all, errors: done.errors, robots_blocked: done.blocked, notice, resumed: resumed_n, halted: done.halted }
 }
 
 /// Local's file name: a 4-digit index and the URL with unsafe characters as underscores.

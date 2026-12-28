@@ -8,7 +8,7 @@ usage:
   fcb crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--concurrency N]
                   [--delay MS] [--per-domain N] [--retry-budget MS]
                   [--include-glob PATTERN]... [--exclude-glob PATTERN]... [--no-sitemap]
-                  [--out DIR] [--ignore-robots] [--full-page] [--public-only]
+                  [--out DIR [--resume]] [--ignore-robots] [--full-page] [--public-only]
   fcb map <url> [--limit N] [--search TEXT] [--public-only]
                 [--include-glob PATTERN]... [--exclude-glob PATTERN]... [--no-sitemap]
                 [--ignore-robots] [--respect-robots]
@@ -20,6 +20,11 @@ connections at once (2). A robots.txt Crawl-delay only raises the pause (up to 3
 sitemaps included); it never lowers it. 429 and 503 are retried once per page after
 Retry-After (seconds or an HTTP date), at most 60 s per response and at most
 --retry-budget MS (30000) in all for the crawl; a Retry-After beyond either is not waited for.
+
+--out DIR writes each page as it finishes, with its number in the crawl's own order, and keeps
+a journal (.fcb-crawl.jsonl) beside it. --resume continues an interrupted crawl, retrying pages
+that failed; without --resume the same command in the same directory starts again. One crawl at
+a time per directory.
 
 URL filters (crawl and map): --include-glob PATTERN and --exclude-glob PATTERN take globs,
 not Firecrawl Local's regular expressions: * matches any run of characters (including / and ?),
@@ -57,6 +62,7 @@ priv struct Args {
     exclude: Vec<str> = []
     no_sitemap: bool = false
     respect_robots: bool = false
+    resume: bool = false
     search: str = ""
     repeat: u64 = 1
     port: u16 = 3002
@@ -108,6 +114,7 @@ priv fn parse_args(argv: Vec<str>) -> Args {
         else if x == "--exclude-glob" && has_next { a.exclude.push(next.clone()); i += 1 }
         else if x == "--no-sitemap" { a.no_sitemap = true }
         else if x == "--respect-robots" { a.respect_robots = true }
+        else if x == "--resume" { a.resume = true }
         else if x == "--json" { }
         else if (x == "--timeout") && has_next { a.timeout_ms = num_flag(mut a, x, next, MS_MAX); i += 1 }
         else if (x == "--limit" || x == "-l") && has_next { a.limit = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
@@ -203,6 +210,7 @@ priv fn cmd_map(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.
 }
 
 priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if a.resume && a.out.len() == 0 { std.sys.Stdio.eprintln("--resume needs --out DIR"); return 2 }
     let o = CrawlOpts {
         limit: if a.limit == 0 { 100 } else { a.limit },
         max_depth: a.max_depth,
@@ -217,28 +225,24 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, st
         include: a.include.clone(),
         exclude: a.exclude.clone(),
         no_sitemap: a.no_sitemap,
+        out: a.out.clone(),
+        resume: a.resume,
     }
     let t0 = std.sys.Clock.now()
     let res = crawl_site(a.targets[0], o)
     if res.notice.len() > 0 { std.sys.Stdio.eprintln(res.notice) }
+    if res.fatal.len() > 0 { std.sys.Stdio.eprintln(res.fatal); return 2 }
     let ms = (std.sys.Clock.now() - t0) / 1_000_000
     let cs = (ms % 1000) / 10
     let secs = if cs < 10 { "${ms / 1000}.0$cs" } else { "${ms / 1000}.$cs" }
     if a.out.len() > 0 {
-        std.sys.Fs.make_dir_all(a.out) catch { e => { std.sys.Stdio.eprintln("${a.out}: ${std.text.show(e)}"); return 1 } }
-        let slots: Vec<u64> = []
-        for k in 0..res.pages.len() { slots.push(k) }
-        let index = std.tasks.par_map_dynamic(slots, 16) { k =>
-            let p = res.pages[k]
-            let name = file_name_for(p.url, k)
-            let body = "---\nurl: ${std.json.encode(one_line(p.url))}\ntitle: ${std.json.encode(one_line(p.title))}\n---\n\n${p.markdown}\n"
-            let failed = ""
-            std.sys.Fs.write_atomic("${a.out}/$name", std.bytes.of_str(body)) catch { e => failed = "$name: ${std.text.show(e)}" }
-            if failed.len() > 0 { "!$failed" } else { "$name\t${one_line(p.url)}\t${one_line(p.title)}" }
+        let resumed = if res.resumed > 0 { " (${res.resumed} already done in an earlier run)" } else { "" }
+        std.sys.Stdio.eprintln("${res.pages.len()} pages$resumed in ${secs}s, ${res.errors.len()} errors, ${res.robots_blocked.len()} skipped by robots.txt, saved to ${a.out}")
+        for p in res.pages { say("${one_line(p.file)}\t${one_line(p.url)}\t${one_line(p.title)}\n") }
+        if res.halted || res.errors.len() > 0 {
+            for e in res.errors { std.sys.Stdio.eprintln("error: ${one_line(e)}") }
+            return 1
         }
-        for line in index { if line.starts_with("!") { std.sys.Stdio.eprintln(line[1..]); return 1 } }
-        std.sys.Stdio.eprintln("${res.pages.len()} pages in ${secs}s, ${res.errors.len()} errors, ${res.robots_blocked.len()} skipped by robots.txt, saved to ${a.out}")
-        for line in index { say(line); say("\n") }
         return 0
     }
     say("{\"success\":true,\"status\":\"completed\",\"total\":${res.pages.len()},\"completed\":${res.pages.len()},\"creditsUsed\":0,\"elapsedSeconds\":${secs},\"errors\":[")

@@ -14,7 +14,7 @@ priv layer Picky(any: u16, html: u16): Web {
 priv const OFF: CloudCfg = CloudCfg { on: false }
 
 test "a site that answers 404 to anyone who takes markdown is scraped, crawled and mapped" {
-    provide { Names, Picky(404, 200), std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+    provide { Names, Picky(404, 200), std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.PoolTasks } {
         let s = scrape_url("https://e.com/", true, 1000, OFF)
         assert s.markdown.contains("Welcome")
         assert s.data_json.contains("\"statusCode\":200")
@@ -48,7 +48,7 @@ priv fn read_as(ctype: str, body: Vec<u8>, gz: bool) -> str {
     headers.append("Content-Type", ctype) ?? ()
     if gz { headers.append("Content-Encoding", "gzip") ?? () }
     let sent = if gz { std.compress.gzip.compress(body) } else { body.clone() }
-    provide { Names, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, headers, body: sent }) }), Direct } {
+    provide { Names, std.sys.Clock.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, headers, body: sent }) }), Direct } {
         scrape_url("https://e.com/", false, 1000, OFF).markdown
     }
 }

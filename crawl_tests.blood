@@ -89,7 +89,7 @@ test "map lists robots-disallowed URLs by default, filters only when asked" {
         ],
         default_reply: .Some(.Ok { status: 404 }),
     }
-    provide { Names, std.sys.Clock.Fixed, http.Client.Stub(cfg), Direct } {
+    provide { Names, std.sys.Clock.Fixed, std.sys.MemFs, http.Client.Stub(cfg), Direct } {
         let plain = map_site("https://e.com/", 10, "", MapOpts {})
         assert plain.contains("https://e.com/private/x") && plain.contains("https://e.com/ok")
         let respect = map_site("https://e.com/", 10, "", MapOpts { respect_robots: true })
@@ -102,7 +102,7 @@ test "robots.txt 5xx denies the site, 4xx allows it" {
         routes: [http.StubRoute { matcher: .Exact { path: "/robots.txt" }, reply: .Ok { status: 500, body: std.bytes.of_str("") } }],
         default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str("<main><p>Home</p></main>") }),
     }
-    provide { Names, std.sys.Clock.Fixed, http.Client.Stub(five), Direct, std.tasks.PoolTasks } {
+    provide { Names, std.sys.Clock.Fixed, std.sys.MemFs, http.Client.Stub(five), Direct, std.tasks.PoolTasks } {
         let r = crawl_site("https://e.com/", CrawlOpts {})
         assert r.pages.len() == 0 && r.robots_blocked.len() == 1
     }
@@ -110,7 +110,7 @@ test "robots.txt 5xx denies the site, 4xx allows it" {
         routes: [http.StubRoute { matcher: .Exact { path: "/robots.txt" }, reply: .Ok { status: 404, body: std.bytes.of_str("") } }],
         default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str("<main><p>Home</p></main>") }),
     }
-    provide { Names, std.sys.Clock.Fixed, http.Client.Stub(four), Direct, std.tasks.PoolTasks } {
+    provide { Names, std.sys.Clock.Fixed, std.sys.MemFs, http.Client.Stub(four), Direct, std.tasks.PoolTasks } {
         let r = crawl_site("https://e.com/", CrawlOpts { max_depth: 0 })
         assert r.pages.len() == 1
     }
@@ -147,4 +147,14 @@ test "map default fetches the start page despite Disallow /; --respect-robots bl
         let respect = map_site("https://e.com/", 10, "", MapOpts { respect_robots: true })
         assert respect.len() == 0
     }
+test "page file names are safe and checked against their URL" {
+    let n = file_name_for("https://e.com/a/b?x=1", 0)
+    assert n == "0001-e.com_a_b_x_1.md"
+    assert valid_file_name("https://e.com/a/b?x=1", n)
+    assert !valid_file_name("https://e.com/a/b?x=1", "../evil.md")
+    assert !valid_file_name("https://e.com/x", "0001-e.com_a_b_x_1.md")
+    assert !valid_file_name("https://e.com/a/b?x=1", "0001-e.com_a_b_x_1.md\n")
+    let p = CrawlPage { url: "https://e.com/a\u{1b}", title: "T\nX", markdown: "body" }
+    let text = page_file_text(p)
+    assert text.contains("url: \"https://e.com/a\"") && text.contains("title: \"T X\"") && text.ends_with("body\n")
 }

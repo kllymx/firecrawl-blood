@@ -4,7 +4,7 @@ simultaneous connections, robots.txt (Disallow and Crawl-delay), and Retry-After
 HTTP date, cap and total budget).
 
     python3 tests/crawl_polite.py [path/to/fcb]"""
-import atexit, email.utils, gzip, json, os, subprocess, sys, threading, tempfile, shutil, time
+import atexit, email.utils, gzip, json, os, signal, subprocess, sys, threading, tempfile, shutil, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 FCB = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.abspath("fcb")
@@ -13,7 +13,8 @@ ACTIVE = [0, 0]   # current, max
 LOCK = threading.Lock()
 CFG = {"robots": "User-agent: *\nDisallow: /private\n", "slow": 0.0, "retry_once": set(), "retried": set(),
        "always_429": set(), "retry_after": "1", "date_retry": set(),
-       "robots_status": 200, "robots_redirect": "", "sitemap_retry": False, "sitemap_retried": False, "sitemap_404": False}
+       "robots_status": 200, "robots_redirect": "", "sitemap_retry": False, "sitemap_retried": False, "sitemap_404": False,
+       "fail_flaky": False}
 
 def page(title, links):
     body = "".join(f'<a href="{l}">{l}</a> ' for l in links)
@@ -72,6 +73,8 @@ class H(BaseHTTPRequestHandler):
                 if "markdown" in (self.headers.get("Accept") or ""):
                     return self.send(403, "no", "text/plain")
                 return self.send(200, page("Forbidden HTML", []), "text/html")
+            if self.path == "/flaky" and CFG["fail_flaky"]: return self.send(500, "no", "text/plain")
+            if self.path == "/always-500": return self.send(500, "no", "text/plain")
             if self.path in CFG["always_429"]:
                 self.send_response(429); self.send_header("Retry-After", CFG["retry_after"]); self.send_header("Content-Length", "0"); self.end_headers(); return
             if self.path in CFG["retry_once"] and self.path not in CFG["retried"]:
@@ -120,6 +123,11 @@ def run(args, timeout=120):
     t0 = time.time()
     r = subprocess.run([FCB, *args], capture_output=True, text=True, env=dict(os.environ, FIRECRAWL_CLOUD="off"), timeout=timeout)
     return r, time.time() - t0
+def fname(url, n):
+    u = url[8:] if url.startswith("https://") else url[7:] if url.startswith("http://") else url
+    slug = "".join(c if (c.isalnum() and ord(c) < 128) or c in ".-" else "_" for c in u)
+    body = slug.strip("_")[:120]
+    return f"{n:04d}-{body}.md"
 def fetched(): return [p for _, p in LOG]
 def pages_only(): return [p for p in fetched() if p not in ("/robots.txt", "/sitemap.xml", "/sitemap_index.xml", "/sub.xml")]
 
@@ -135,7 +143,11 @@ check("--ignore-robots requests it", any(x.startswith("/private") for x in pages
 
 SITE["/links-other-port"] = page("Other port link", [BASE2 + "/other"])
 SITE["/sitemap-only-page"] = page("Only sitemap", [])
-SITE["/"] = page("Home", ["/guide/a", "/guide/b", "/news/x", "/private/p", "/links-other-port"])
+SITE["/flaky-start"] = page("Flaky start", ["/flaky"])
+SITE["/flaky"] = page("Flaky", ["/flaky/child"])
+SITE["/flaky/child"] = page("Flaky child", [])
+SITE["/errors-start"] = page("Errors", ["/always-500"])
+SITE["/"] = page("Home", ["/guide/a", "/guide/b", "/news/x", "/private/p"])
 
 print("URL filters, sitemaps and map")
 r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "50", "--include-glob", "/guide/*"])
@@ -185,7 +197,7 @@ r, _ = run(["map", BASE + "/", "--limit", "100", "--include-glob", "/guide/*"])
 check("map --include-glob filters the list", "/guide/a" in r.stdout and "/news/x" not in r.stdout and "/private/p" not in r.stdout, r.stdout[:300])
 r, _ = run(["map", BASE + "/", "--limit", "100", "--exclude-glob", "/guide/*"])
 check("map --exclude-glob filters the list", "/guide/a" not in r.stdout and "/news/x" in r.stdout, r.stdout[:300])
-r, _ = run(["map", BASE + "/", "--limit", "100"])
+r, _ = run(["map", BASE + "/links-other-port", "--limit", "100"])
 check("map drops links to another port of the same host", BASE2 not in r.stdout, r.stdout[:300])
 LOG2.clear()
 r, _ = run(["crawl", BASE + "/links-other-port", "--delay", "0", "--entire-domain", "--limit", "10"])
@@ -283,6 +295,132 @@ CFG["sitemap_404"] = False
 seq = [(t, pth) for t, pth in LOG if pth not in ("/robots.txt", "/sitemap.xml")]
 gaps = [b[0] - a[0] for a, b in zip(seq, seq[1:])]
 check("a 4xx retry for HTML takes its own pacing turn", len(seq) == 3 and [p for _, p in seq].count("/forbid-html") == 2 and min(gaps) >= 0.24 and "/forbid-html" in r.stdout and r.returncode == 0, ([(round(t - seq[0][0], 2), p) for t, p in seq], r.stdout[:200], r.stderr[:200]))
+
+print("output directory, journal and resume")
+def tdir():
+    d = tempfile.mkdtemp(prefix="fcb-crawl-"); atexit.register(shutil.rmtree, d, True); return d
+def md_files(d): return sorted(f for f in os.listdir(d) if f.endswith(".md"))
+def journal_records(d):
+    p = os.path.join(d, ".fcb-crawl.jsonl")
+    out = []
+    for l in open(p, encoding="utf-8", errors="replace").read().split("\n"):
+        if not l.strip(): continue
+        try: out.append(json.loads(l))
+        except Exception: pass
+    return out
+
+out1 = tdir()
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "3", "--out", out1])
+files1 = md_files(out1)
+check("--out writes pages and a journal", r.returncode == 0 and len(files1) == 3 and os.path.exists(os.path.join(out1, ".fcb-crawl.jsonl")) and len([l for l in r.stdout.splitlines() if l.strip()]) == 3, (r.returncode, files1, r.stderr[:200]))
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "3", "--out", out1])
+files1b = md_files(out1)
+check("the same command in the same directory starts again without --resume", r.returncode == 0 and files1b == files1 and sum(1 for x in journal_records(out1) if x.get("k") == "hdr") == 1, (r.returncode, files1b, r.stderr[:200]))
+r, _ = run(["crawl", BASE + "/guide/a", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "3", "--out", out1, "--resume"])
+check("a journal of another crawl is refused", r.returncode == 2 and "different crawl" in r.stderr, r.stderr[:200])
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "3", "--out", out1, "--resume", "--include-glob", "/guide/*"])
+check("a journal from another filter set is refused", r.returncode == 2 and "different crawl" in r.stderr, r.stderr[:200])
+outp = tdir()
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "3", "--out", outp])
+first_urls = set(pages_only()); first_files = md_files(outp)
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "7", "--out", outp, "--resume"])
+second_urls = set(pages_only()); files2 = md_files(outp)
+check("--resume does not fetch a finished page again", not (first_urls & second_urls), f"first={first_urls} second={second_urls}")
+check("--resume carries on to the new limit, keeping the first names", len(files2) == 7 and files2[:3] == first_files and "3 already done" in r.stderr, f"{files2} {r.stderr[:200]}")
+lines = [l for l in r.stdout.splitlines() if l.strip()]
+check("the index it prints lists all 7 pages once", len(lines) == 7 and len({l.split('\t')[1] for l in lines}) == 7, lines)
+r, _ = run(["crawl", BASE + "/", "--resume"])
+check("--resume without --out says what it needs", r.returncode == 2 and "--out" in r.stderr, r.stderr[:200])
+r, _ = run(["crawl", BASE + "/", "--out", tdir(), "--resume"])
+check("--resume with nothing to resume says so", r.returncode == 2 and "nothing to resume" in r.stderr, r.stderr[:200])
+outn = os.path.join(tdir(), "newdir")
+r, _ = run(["crawl", "not-a-url", "--out", outn])
+check("an invalid URL is fatal and leaves no journal or directory", r.returncode == 2 and "bad url" in r.stderr and not os.path.exists(os.path.join(outn, ".fcb-crawl.jsonl")) and not os.path.exists(outn), (r.returncode, r.stderr[:200]))
+
+# deterministic numbering between two fresh runs
+outa, outb = tdir(), tdir()
+run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "5", "--out", outa])
+run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "5", "--out", outb])
+check("file numbering is deterministic across executions", md_files(outa) == md_files(outb), (md_files(outa), md_files(outb)))
+
+# failed page is not marked done, and resume retries it and follows its links
+outf = tdir()
+CFG["fail_flaky"] = True
+r, _ = run(["crawl", BASE + "/flaky-start", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "5", "--out", outf])
+check("--out returns 1 on an error and shows the detail", r.returncode == 1 and "HTTP 500" in r.stderr and len(md_files(outf)) == 1, (r.returncode, r.stderr[:200], md_files(outf)))
+not_done = any(x.get("k") == "page" and x.get("url", "").endswith("/flaky") for x in journal_records(outf))
+check("a page that failed is not marked done in the journal", not not_done, journal_records(outf))
+CFG["fail_flaky"] = False
+r, _ = run(["crawl", BASE + "/flaky-start", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "5", "--out", outf, "--resume"])
+check("--resume retries the failed page and recovers the links it discovers", r.returncode == 0 and "/flaky" in pages_only() and "/flaky/child" in pages_only() and len(md_files(outf)) == 3, (r.returncode, pages_only(), md_files(outf), r.stderr[:200]))
+
+# two crawls in one directory: the second is refused while the first holds the lock
+outl = tdir(); CFG["slow"] = 0.4
+proc = subprocess.Popen([FCB, "crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "5", "--out", outl],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ, FIRECRAWL_CLOUD="off"))
+for _ in range(500):
+    if os.path.exists(os.path.join(outl, ".fcb-crawl.jsonl")): break
+    time.sleep(0.01)
+time.sleep(0.05)
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "1", "--out", outl], timeout=10)
+check("a second crawl in the same directory is refused by the lock", r.returncode == 2 and "another crawl" in r.stderr, (r.returncode, r.stderr[:200]))
+proc.send_signal(signal.SIGTERM); proc.wait(); CFG["slow"] = 0.0
+
+# repeated SIGKILL and resume
+outk = tdir(); CFG["slow"] = 0.12
+for cycle in range(2):
+    args = [FCB, "crawl", BASE + "/", "--delay", "80" if cycle == 0 else "40", "--entire-domain", "--no-sitemap", "--limit", "9", "--out", outk]
+    if cycle: args.append("--resume")
+    LOG.clear()
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ, FIRECRAWL_CLOUD="off"))
+    target = 2 if cycle == 0 else 4
+    for _ in range(1000):
+        if len(md_files(outk)) >= target: break
+        if proc.poll() is not None: break
+        time.sleep(0.01)
+    proc.send_signal(signal.SIGKILL); proc.wait()
+done_before = sorted(md_files(outk))
+done_urls = set()
+for x in journal_records(outk):
+    if x.get("k") == "page": done_urls.add(x.get("url", ""))
+CFG["slow"] = 0.0
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "9", "--out", outk, "--resume"])
+after = pages_only(); final = sorted(md_files(outk))
+check("killed twice with SIGKILL, some pages were already saved", 2 <= len(done_before) < 8, done_before)
+check("the resumed run finishes the crawl (the site has 8 pages open to it)", r.returncode == 0 and len(final) == 8 and not (done_urls & set(BASE + p for p in after)), (r.returncode, final, done_urls, after, r.stderr[:200]))
+
+# a write failure halts the crawl, and workers waking from a pause do not fetch more
+outh = tdir()
+os.makedirs(os.path.join(outh, fname(BASE + "/", 1)))
+r, _ = run(["crawl", BASE + "/", "--delay", "200", "--concurrency", "4", "--per-domain", "4", "--entire-domain", "--no-sitemap", "--limit", "5", "--out", outh])
+check("a page write failure stops the crawl and returns 1", r.returncode == 1 and "cannot write" in r.stderr, (r.returncode, r.stderr[:300]))
+check("no other page is fetched after the halt", not any(x in fetched() for x in ("/guide/a", "/guide/b", "/news/x")), fetched())
+check("the failed page is not journalled as done", not any(x.get("k") == "page" for x in journal_records(outh)), journal_records(outh))
+
+# a tampered or torn journal
+outm = tdir()
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "1", "--out", outm])
+jp = os.path.join(outm, ".fcb-crawl.jsonl")
+LOG2.clear()
+with open(jp, "a") as f:
+    bad_name = fname(BASE + "/news/x", 50)
+    f.write(json.dumps({"k": "seed", "keep": [BASE2 + "/other"], "blk": []}) + "\n")
+    f.write(json.dumps({"k": "page", "url": BASE + "/news/x", "depth": 1, "title": "T\nINJECT", "file": bad_name, "keep": [], "blk": []}) + "\n")
+    f.write(json.dumps({"k": "page", "url": BASE + "/guide/a", "depth": 1, "title": "evil", "file": "../evil.md", "keep": [], "blk": []}) + "\n")
+    f.write(json.dumps({"k": "page", "url": BASE2 + "/other", "depth": 1, "title": "far", "file": fname(BASE2 + "/other", 60), "keep": [], "blk": []}) + "\n")
+    f.write('{"k":"page"')
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "2", "--out", outm, "--resume"])
+check("journal injection: out-of-scope seeds and pages are not fetched, torn lines are ignored", r.returncode == 0 and LOG2 == [] and BASE2 not in r.stdout, (r.returncode, LOG2, r.stdout[:400], r.stderr[:200]))
+check("journal injection: page title is printed on one line and unsafe file names are refused", "\nINJECT" not in r.stdout and "T INJECT" in r.stdout and "../evil.md" not in r.stdout and not os.path.exists(os.path.join(os.path.dirname(outm), "evil.md")), r.stdout[:400])
+outfpr = tdir()
+run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "1", "--out", outfpr])
+jp2 = os.path.join(outfpr, ".fcb-crawl.jsonl")
+lines = open(jp2).read().split("\n")
+hdr = json.loads(lines[0]); hdr["fp"] = "tampered"
+lines[0] = json.dumps(hdr, separators=(",", ":"))
+open(jp2, "w").write("\n".join(lines))
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "1", "--out", outfpr, "--resume"])
+check("a journal with another fingerprint is refused", r.returncode == 2 and "different crawl" in r.stderr, r.stderr[:200])
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
