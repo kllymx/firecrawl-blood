@@ -72,7 +72,7 @@ pub fn plain_body(r: http.ClientResponse, max: u64) -> Option<Vec<u8>> {
     }
     // Some say gzip and send the page as it is.
     if b.len < 2 || b[0] != 0x1f || b[1] != 0x8b { return .Some(b.to_vec()) }
-    let raw = std.compress.gzip.decompress(b, max) catch { _ => return .None }
+    let raw = std.compress.gzip.decompress(b, max) catch { std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => return .None }
     .Some(raw.view_of().to_vec())
 }
 
