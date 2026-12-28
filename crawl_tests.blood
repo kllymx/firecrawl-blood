@@ -23,3 +23,101 @@ test "robots.txt Crawl-delay is read for our group or for *, and capped at 30 s"
     // a Crawl-delay does not end the list of agents that the rules below are for
     assert !robots_allowed(parse_robots("User-agent: *\nCrawl-delay: 1\nUser-agent: otherbot\nDisallow: /p\n"), "/p")
 }
+
+test "glob filters: exclude wins, includes must match, full URL when http, accents and trailing slash" {
+    assert glob_match("/guide/*", "/guide/start")
+    assert glob_match("/guide/*", "/guide/")
+    assert !glob_match("/guide/*", "/guides/start")
+    assert glob_match("*.pdf", "/files/Plan.PDF")
+    assert !glob_match("*.pdf", "/files/plan.pdf?x=1")
+    assert glob_match("*.pdf*", "/files/plan.pdf?x=1")
+    assert glob_match("/a/*/c/*", "/a/b/c/d/e")
+    assert !glob_match("/a/*/c", "/a/b/c/d")
+    assert glob_match("*", "")
+    assert glob_match("", "")
+    assert !glob_match("", "x")
+    assert glob_match("/q?lang=es", "/q?lang=es")
+    assert !glob_match("/q?lang=es", "/qxlang=es")
+    assert glob_match("**/x", "/a/b/x")
+    let inc: Vec<str> = ["/guide/*"]
+    let exc: Vec<str> = ["/guide/b*", "*.pdf"]
+    assert url_passes("https://e.com/guide/a", inc, exc)
+    assert !url_passes("https://e.com/guide/b1", inc, exc)
+    assert !url_passes("https://e.com/guide/a/plan.pdf", inc, exc)
+    assert !url_passes("https://e.com/news/x", inc, exc)
+    assert url_passes("https://e.com/news/x", [], exc)
+    assert url_passes("https://e.com/anything", [], [])
+    assert url_passes("https://e.com/guide/a?lang=en", ["*lang=en"], [])
+    assert !url_passes("https://e.com/guide/a?lang=es", ["*lang=en"], [])
+    assert url_passes("https://e.com/caf%C3%A9/a", ["/café/*"], [])
+    assert !url_passes("https://e.com/a%20b/c", [], ["/a b/*"])
+    assert url_passes("https://e.com/caf%C3%A9", ["https://e.com/café"], [])
+    assert !url_passes("https://e.com/private", [], ["/private/*"])
+    assert url_passes("https://e.com/guide", ["/guide/"], [])
+    assert url_passes("https://e.com/guides", [], ["/guide/*"])
+    assert url_passes("https://e.com/x", ["https://e.com/*"], [])
+    assert !url_passes("https://other.com/x", ["https://e.com/*"], [])
+    // B4: a pattern starting HTTP:// in capitals is still the whole URL
+    assert url_passes("https://e.com/guide/a", ["HTTP*//e.com/guide/*"], [])
+    assert !url_passes("https://other.com/guide/a", ["HTTP*//e.com/guide/*"], [])
+    assert url_passes("https://e.com/x", [], ["HTTP*//sub.e.com/*"])
+    assert !url_passes("https://sub.e.com/x", [], ["HTTP*//sub.e.com/*"])
+}
+
+test "canonical treats host and host/ as one URL, and ports are part of the authority" {
+    assert canonical("http://e.com") == canonical("http://e.com/")
+    assert canonical("http://e.com/a/") == "http://e.com/a"
+    assert canonical("http://e.com/a#x") == "http://e.com/a"
+    assert host_authority("http://127.0.0.1:8080/a") == "127.0.0.1:8080"
+    assert host_authority("http://e.com:80/a") == "e.com"
+    assert host_authority("https://e.com/a") == "e.com"
+    assert host_authority("http://127.0.0.1:8080/a") != host_authority("http://127.0.0.1:8081/a")
+}
+
+test "robots.txt with Unicode spaces before the colon still reads the rule" {
+    let r = parse_robots("User-agent\u{a0}:\u{3000}*\nDisallow\u{3000}: /p\nDisallow\u{202f}:\u{a0}/q\n")
+    assert !robots_allowed(r, "/p")
+    assert !robots_allowed(r, "/q")
+    assert robots_allowed(r, "/")
+}
+
+test "map lists robots-disallowed URLs by default, filters only when asked" {
+    let cfg = http.ClientStubConfig {
+        routes: [
+            page_route("/robots.txt", "User-agent: *\nDisallow: /private\n"),
+            page_route("/", "<main><p>Home</p><a href=\"/private/x\">x</a><a href=\"/ok\">ok</a></main>"),
+        ],
+        default_reply: .Some(.Ok { status: 404 }),
+    }
+    provide { Names, std.sys.Clock.Fixed, http.Client.Stub(cfg), Direct } {
+        let plain = map_site("https://e.com/", 10, "", MapOpts {})
+        assert plain.contains("https://e.com/private/x") && plain.contains("https://e.com/ok")
+        let respect = map_site("https://e.com/", 10, "", MapOpts { respect_robots: true })
+        assert !respect.contains("https://e.com/private/x") && respect.contains("https://e.com/ok")
+    }
+}
+
+test "robots.txt 5xx denies the site, 4xx allows it" {
+    let five = http.ClientStubConfig {
+        routes: [http.StubRoute { matcher: .Exact { path: "/robots.txt" }, reply: .Ok { status: 500, body: std.bytes.of_str("") } }],
+        default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str("<main><p>Home</p></main>") }),
+    }
+    provide { Names, std.sys.Clock.Fixed, http.Client.Stub(five), Direct, std.tasks.PoolTasks } {
+        let r = crawl_site("https://e.com/", CrawlOpts {})
+        assert r.pages.len() == 0 && r.robots_blocked.len() == 1
+    }
+    let four = http.ClientStubConfig {
+        routes: [http.StubRoute { matcher: .Exact { path: "/robots.txt" }, reply: .Ok { status: 404, body: std.bytes.of_str("") } }],
+        default_reply: .Some(.Ok { status: 200, body: std.bytes.of_str("<main><p>Home</p></main>") }),
+    }
+    provide { Names, std.sys.Clock.Fixed, http.Client.Stub(four), Direct, std.tasks.PoolTasks } {
+        let r = crawl_site("https://e.com/", CrawlOpts { max_depth: 0 })
+        assert r.pages.len() == 1
+    }
+}
+
+test "a FirecrawlAgent group is not ours: it can only narrow what * allows" {
+    let r = parse_robots("User-agent: *\nAllow: /\nUser-agent: FirecrawlAgent\nDisallow: /\n")
+    assert !robots_allowed(r, "/")
+    assert !robots_allowed(parse_robots("User-agent: *\nDisallow: /p\nUser-agent: FirecrawlAgent\nAllow: /\n"), "/p")
+}

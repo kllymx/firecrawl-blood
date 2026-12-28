@@ -28,6 +28,16 @@ Flags follow Local's: `--limit` (crawl 100, map 5000), `--max-depth`, `--entire-
 
 A `429` or `503` reply is retried once per page after `Retry-After`, given in seconds or as an HTTP `IMF-fixdate`. Two limits apply: at most 60 seconds are waited for a single reply, and `--retry-budget MS` caps the total wait for the whole crawl (30000 ms by default). A `Retry-After` beyond either limit is not waited for and the page is reported as an error. The wait holds the whole crawl back, not just the worker that saw it.
 
+### Filters, sitemaps and map
+
+`crawl` and `map` take `--include-glob PATTERN` and `--exclude-glob PATTERN` (both repeatable). These are globs, not Firecrawl Local's `--include`/`--exclude` regular expressions: `*` matches any run of characters (including `/` and `?`), everything else is literal, case does not matter, and the whole pattern must match. A pattern is matched against the path with its query (`/guide/*`, `*.pdf`, `*?lang=en`), or against the whole URL when it starts with `http` in any case. Excludes always win; when there are includes one of them must match. The start page of a `crawl` is fetched even when it does not match. `map` applies the same filters to its list.
+
+`--no-sitemap` skips sitemap.xml and the sitemaps named in robots.txt. Sitemaps may be plain XML or `.xml.gz` (gzip-compressed, including sitemap indexes). A sitemap on another site, such as a CDN, must be HTTPS and is never fetched from a private address. A sitemap or link on another port of the same host is out of scope. Only URLs that pass the crawl's scope and filters count against the sitemap limits, so a huge sitemap of unwanted URLs cannot crowd out the wanted ones.
+
+`map` lists URLs regardless of `robots.txt` by default, as 0.3.x did; `--respect-robots` filters the list by it. Fetching the start page and redirects still obeys robots.txt, and a redirect is followed only within the same site domain and port. `map --ignore-robots --no-sitemap` does not request `robots.txt` at all. Filtering and crawling both treat the host and its non-default port as part of the site: a link or sitemap on another port of the same host does not enter.
+
+A `robots.txt` 4xx response allows everything. A 429, a 5xx response, a network failure or a robots.txt that redirects to another host or port is treated as "do not crawl this site" rather than allowing everything. A sitemap 429/503 with `Retry-After` (seconds or HTTP date) is waited out once within the crawl's retry budget; otherwise that sitemap is skipped.
+
 `crawl` runs `--concurrency` workers (at most `--per-domain`). Each one fetches a page, converts it and queues its links, and pages come back in queue order. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses. Without `--out` it prints one JSON document with every page.
 
 `map` lists subdomains too. The [Public Suffix List](https://publicsuffix.org/) decides where a site ends, as in Local: `docs.example.co.uk` belongs to `example.co.uk`, but `someone.github.io` and `another.github.io` are separate sites.

@@ -19,7 +19,7 @@ test "a site that answers 404 to anyone who takes markdown is scraped, crawled a
         assert s.markdown.contains("Welcome")
         assert s.data_json.contains("\"statusCode\":200")
         assert crawl_site("https://e.com/", CrawlOpts { limit: 1 }).pages.len() == 1
-        assert map_site("https://e.com/", 10, "").contains("https://e.com/next")
+        assert map_site("https://e.com/", 10, "", MapOpts {}).contains("https://e.com/next")
     }
 }
 

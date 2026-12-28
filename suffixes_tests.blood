@@ -20,7 +20,7 @@ test "map keeps to the start page's site where many share a suffix" {
         page_route("/", "<main><p>Home</p><a href=\"/c\">c</a><a href=\"https://docs.facebook.github.io/d\">d</a><a href=\"https://meta.github.io/e\">e</a></main>"),
     ]
     provide { Names, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { routes, default_reply: .Some(.Ok { status: 404 }) }), Direct } {
-        let links = map_site("https://facebook.github.io/", 100, "")
+        let links = map_site("https://facebook.github.io/", 100, "", MapOpts {})
         assert links == ["https://facebook.github.io/from-theirs", "https://facebook.github.io/a", "https://facebook.github.io/", "https://facebook.github.io/c", "https://docs.facebook.github.io/d"]
     }
 }

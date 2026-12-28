@@ -4,7 +4,7 @@ simultaneous connections, robots.txt (Disallow and Crawl-delay), and Retry-After
 HTTP date, cap and total budget).
 
     python3 tests/crawl_polite.py [path/to/fcb]"""
-import atexit, email.utils, os, subprocess, sys, threading, tempfile, shutil, time
+import atexit, email.utils, gzip, os, subprocess, sys, threading, tempfile, shutil, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 FCB = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.abspath("fcb")
@@ -12,7 +12,8 @@ LOG = []          # (time, path)
 ACTIVE = [0, 0]   # current, max
 LOCK = threading.Lock()
 CFG = {"robots": "User-agent: *\nDisallow: /private\n", "slow": 0.0, "retry_once": set(), "retried": set(),
-       "always_429": set(), "retry_after": "1", "date_retry": set(), "sitemap_404": False}
+       "always_429": set(), "retry_after": "1", "date_retry": set(),
+       "robots_status": 200, "robots_redirect": "", "sitemap_retry": False, "sitemap_retried": False, "sitemap_404": False}
 
 def page(title, links):
     body = "".join(f'<a href="{l}">{l}</a> ' for l in links)
@@ -38,13 +39,33 @@ class H(BaseHTTPRequestHandler):
         try:
             time.sleep(CFG["slow"])
             port = self.server.server_address[1]
-            if self.path == "/robots.txt": return self.send(200, CFG["robots"].replace("{port}", str(port)), "text/plain")
+            if self.path == "/robots.txt":
+                if CFG["robots_redirect"]:
+                    self.send_response(302); self.send_header("Location", CFG["robots_redirect"]); self.send_header("Content-Length", "0"); self.end_headers(); return
+                if CFG["robots_status"] != 200: return self.send(CFG["robots_status"], "", "text/plain")
+                return self.send(200, CFG["robots"].replace("{port}", str(port)), "text/plain")
             if self.path == "/sitemap.xml":
                 if CFG["sitemap_404"]: return self.send(404, "no", "text/plain")
                 return self.send(200, '<?xml version="1.0"?><urlset>' + "".join(f"<url><loc>http://127.0.0.1:{port}{p}</loc></url>" for p in ["/guide/a", "/map/sitemap-only"]) + "</urlset>", "application/xml")
             if self.path == "/sitemap_index.xml": return self.send(200, f"<sitemapindex><sitemap><loc>http://127.0.0.1:{port}/sub.xml</loc></sitemap></sitemapindex>", "application/xml")
             if self.path == "/sub.xml": return self.send(200, f"<urlset><url><loc>http://127.0.0.1:{port}/sub/page</loc></url></urlset>", "application/xml")
             if self.path == "/sub/page": return self.send(200, page("In sub", []), "text/html")
+            if self.path == "/sitemap_gz.xml": return self.send(200, f"<sitemapindex><sitemap><loc>http://127.0.0.1:{port}/sub.xml.gz</loc></sitemap></sitemapindex>", "application/xml")
+            if self.path == "/sub.xml.gz": return self.send(200, gzip.compress(f"<urlset><url><loc>http://127.0.0.1:{port}/map/in-gzip</loc></url></urlset>".encode()), "application/gzip")
+            if self.path == "/map/in-gzip": return self.send(200, page("In gzip", []), "text/html")
+            if self.path == "/sitemap_retry.xml":
+                if CFG["sitemap_retry"] and not CFG["sitemap_retried"]:
+                    CFG["sitemap_retried"] = True
+                    self.send_response(429); self.send_header("Retry-After", "1"); self.send_header("Content-Length", "0"); self.end_headers(); return
+                return self.send(200, f"<urlset><url><loc>http://127.0.0.1:{port}/from-retry</loc></url></urlset>", "application/xml")
+            if self.path == "/from-retry": return self.send(200, page("From retry", []), "text/html")
+            if self.path == "/sitemap_huge.xml": return self.send(200, f"<sitemapindex><sitemap><loc>http://127.0.0.1:{port}/huge1.xml</loc></sitemap><sitemap><loc>http://127.0.0.1:{port}/small.xml</loc></sitemap></sitemapindex>", "application/xml")
+            if self.path == "/huge1.xml":
+                return self.send(200, "<urlset>" + "".join(f"<url><loc>http://127.0.0.1:{port}/unwanted/{i}</loc></url>" for i in range(600)) + "</urlset>", "application/xml")
+            if self.path == "/small.xml": return self.send(200, f"<urlset><url><loc>http://127.0.0.1:{port}/desired/one</loc></url></urlset>", "application/xml")
+            if self.path == "/desired/one": return self.send(200, page("Desired", []), "text/html")
+            if self.path == "/go":
+                self.send_response(302); self.send_header("Location", BASE2 + "/admin"); self.send_header("Content-Length", "0"); self.end_headers(); return
             if self.path == "/forbid-html":
                 if "markdown" in (self.headers.get("Accept") or ""):
                     return self.send(403, "no", "text/plain")
@@ -69,6 +90,23 @@ srv = ThreadingHTTPServer(("127.0.0.1", 0), H); PORT = srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 BASE = f"http://127.0.0.1:{PORT}"
 
+LOG2 = []
+class H2(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_GET(self):
+        with LOCK: LOG2.append(self.path)
+        if self.path == "/robots.txt": return self.send(200, "User-agent: *\nDisallow: /secret\n", "text/plain")
+        if self.path == "/admin": return self.send(200, page("Admin", []), "text/html")
+        if self.path == "/other": return self.send(200, page("Other", []), "text/html")
+        self.send(404, "no", "text/plain")
+    def send(self, code, body, ctype):
+        b = body if isinstance(body, bytes) else body.encode()
+        self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+srv2 = ThreadingHTTPServer(("127.0.0.1", 0), H2); PORT2 = srv2.server_address[1]
+threading.Thread(target=srv2.serve_forever, daemon=True).start()
+BASE2 = f"http://127.0.0.1:{PORT2}"
+
 passed = failed = 0
 def check(name, cond, detail=""):
     global passed, failed
@@ -91,6 +129,81 @@ check("a Disallow'd path is never requested", not any(x.startswith("/private") f
 check("the page it hid is reported as skipped by robots.txt", "/private/p" in r.stdout, r.stdout[-200:])
 r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--ignore-robots", "--limit", "50"])
 check("--ignore-robots requests it", any(x.startswith("/private") for x in pages_only()))
+
+
+SITE["/links-other-port"] = page("Other port link", [BASE2 + "/other"])
+SITE["/sitemap-only-page"] = page("Only sitemap", [])
+SITE["/"] = page("Home", ["/guide/a", "/guide/b", "/news/x", "/private/p", "/links-other-port"])
+
+print("URL filters, sitemaps and map")
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "50", "--include-glob", "/guide/*"])
+p = pages_only()
+check("--include-glob keeps to /guide/* (and the start page)", set(p) == {"/", "/guide/a", "/guide/b", "/guide/a1", "/guide/a2", "/guide/b1"}, sorted(set(p)))
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "50", "--exclude-glob", "/guide/a*", "--exclude-glob", "*/news/*"])
+p = pages_only()
+check("--exclude-glob drops what matches, several times over", not any(x.startswith("/guide/a") or x.startswith("/news") for x in p) and "/guide/b" in p, sorted(set(p)))
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "50", "--include-glob", "/guide/*", "--exclude-glob", "/guide/b*"])
+check("exclude wins over include", set(pages_only()) == {"/", "/guide/a", "/guide/a1", "/guide/a2"}, sorted(set(pages_only())))
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "50", "--include-glob", "HTTP://127.0.0.1:" + str(PORT) + "/guide/*"])
+check("a pattern starting HTTP:// in capitals matches the whole URL", any(x.startswith("/guide/") for x in pages_only()) and "/news/x" not in pages_only(), sorted(set(pages_only())))
+r, _ = run(["crawl", BASE + "/", "--include", "/guide/*"])
+check("--include (Local's regex flag) is not quietly reused as a glob", r.returncode == 2 and "unknown flag" in r.stderr, r.stderr[:200])
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "50"])
+check("a URL only in sitemap.xml is crawled", "/map/sitemap-only" in pages_only(), sorted(set(pages_only())))
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "50", "--no-sitemap"])
+check("--no-sitemap skips them", "/map/sitemap-only" not in pages_only() and "/sitemap.xml" not in fetched(), sorted(set(fetched())))
+CFG["robots"] = f"User-agent: *\nDisallow: /private\nSitemap: {BASE}/sitemap_gz.xml\n"
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "50"])
+check("a sitemap index and a .xml.gz it names are read", "/map/in-gzip" in pages_only(), sorted(set(pages_only())))
+CFG["robots"] = "User-agent: *\nDisallow: /private\n"
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "50", "--max-depth", "0"])
+check("--max-depth 0 does not crawl a sitemap's URLs", pages_only() == ["/"], sorted(set(pages_only())))
+CFG["robots"] = f"User-agent: *\nDisallow: /private\nSitemap: {BASE}/sitemap_huge.xml\n"
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "100", "--include-glob", "/desired/*"])
+check("unwanted sitemap URLs do not spend the sitemap cap", "/desired/one" in pages_only(), sorted(set(pages_only())))
+CFG["robots"] = "User-agent: *\nDisallow: /private\n"
+r, _ = run(["map", BASE + "/", "--limit", "100"])
+check("map lists sitemap URLs and robots-disallowed links by default (as 0.3.x)", "/map/sitemap-only" in r.stdout and "/guide/b" in r.stdout and "/private/p" in r.stdout, r.stdout[:400])
+r, _ = run(["map", BASE + "/", "--limit", "100", "--respect-robots"])
+check("map --respect-robots hides robots-disallowed URLs", "/private/p" not in r.stdout and "/guide/b" in r.stdout, r.stdout[:300])
+r, _ = run(["map", BASE + "/", "--limit", "100", "--ignore-robots", "--no-sitemap"])
+check("map --ignore-robots --no-sitemap does not ask for robots.txt or sitemaps", "/robots.txt" not in fetched() and "/sitemap.xml" not in fetched() and "/private/p" in r.stdout, fetched()[:5])
+r, _ = run(["map", BASE + "/", "--limit", "100", "--include-glob", "/guide/*"])
+check("map --include-glob filters the list", "/guide/a" in r.stdout and "/news/x" not in r.stdout and "/private/p" not in r.stdout, r.stdout[:300])
+r, _ = run(["map", BASE + "/", "--limit", "100", "--exclude-glob", "/guide/*"])
+check("map --exclude-glob filters the list", "/guide/a" not in r.stdout and "/news/x" in r.stdout, r.stdout[:300])
+r, _ = run(["map", BASE + "/", "--limit", "100"])
+check("map drops links to another port of the same host", BASE2 not in r.stdout, r.stdout[:300])
+LOG2.clear()
+r, _ = run(["crawl", BASE + "/links-other-port", "--delay", "0", "--entire-domain", "--limit", "10"])
+check("crawl does not follow a link to another port of the same host", LOG2 == [] and "/other" not in pages_only(), LOG2)
+LOG2.clear()
+CFG["robots"] = f"User-agent: *\nDisallow: /private\nSitemap: {BASE2}/sitemap.xml\n"
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "5"])
+check("a sitemap on another port of the same host is not fetched", LOG2 == [], LOG2)
+CFG["robots"] = "User-agent: *\nDisallow: /private\n"
+LOG2.clear()
+r, _ = run(["map", BASE + "/go", "--limit", "10"])
+check("map does not follow a redirect to another origin/port", LOG2 == [] and "/admin" not in r.stdout, LOG2)
+LOG2.clear()
+CFG["robots_redirect"] = BASE2 + "/robots.txt"
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--limit", "2"])
+check("a robots.txt that redirects across origins is not followed (and the site is left alone)", LOG2 == [] and "/" not in pages_only() and '"total":0' in r.stdout, (LOG2, fetched(), r.stdout[:200]))
+CFG["robots_redirect"] = ""
+for st in (500, 429):
+    CFG["robots_status"] = st
+    r, _ = run(["crawl", BASE + "/", "--delay", "0", "--limit", "2"])
+    check(f"robots.txt {st} denies the site instead of allowing everything", "/" not in pages_only() and '"total":0' in r.stdout, (fetched(), r.stdout[:200]))
+CFG["robots_status"] = 404
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--limit", "2"])
+check("robots.txt 404 allows everything", "/" in pages_only(), fetched()[:3])
+CFG["robots_status"] = 200
+CFG["robots"] = f"User-agent: *\nDisallow: /private\nSitemap: {BASE}/sitemap_retry.xml\n"
+CFG["sitemap_retry"] = True; CFG["sitemap_retried"] = False
+r, el = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "5"])
+check("a sitemap 429 with Retry-After is waited out once", "/from-retry" in pages_only() and el > 0.9, (el, fetched()))
+CFG["sitemap_retry"] = False
+CFG["robots"] = "User-agent: *\nDisallow: /private\n"
 
 print("pace and connections")
 CFG["slow"] = 0.05

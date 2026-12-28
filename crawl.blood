@@ -26,7 +26,22 @@ pub fn canonical(u: str) -> str {
     let hash = s.find("#") ?? s.len()
     let t = s[..hash].clone()
     let p = std.url.parse(t) catch { std.Malformed { .. } => return "" }
-    if t.ends_with("/") && p.path != "/" { t[..(t.len() - 1)].clone() } else { t }
+    let h = p.href()
+    if h.ends_with("/") && p.path != "/" { h[..(h.len() - 1)].clone() } else { h }
+}
+
+/// The port of a URL, with the default port of its scheme read as absent, as the URL parser does.
+pub fn url_port(u: str) -> Option<u16> {
+    let p = std.url.parse(u) catch { std.Malformed { .. } => return .None }
+    p.port
+}
+
+/// Host and non-default port: what makes a site's authority, for scope.
+pub fn host_authority(u: str) -> str {
+    let h = host_key(u)
+    let p = std.url.parse(u) catch { std.Malformed { .. } => return h }
+    if h.len() == 0 { return h }
+    if p.port is .Some(n) { "$h:$n" } else { h }
 }
 
 priv fn url_path(u: str) -> str {
@@ -64,6 +79,8 @@ pub struct Robots {
     pub sitemaps: Vec<str> = []
     /// Crawl-delay, in ms (0 when absent), at most 30 s.
     pub delay_ms: u64 = 0
+    /// robots.txt could not be read safely (5xx, 429, damaged): treat the site as off limits.
+    pub deny_all: bool = false
 }
 
 /// The names fcb answers to: its own, and Firecrawl Local's, whose page its User-Agent links to.
@@ -126,13 +143,34 @@ priv fn rule_form(r: str) -> str {
 /// Blanks people paste around a rule: the ASCII ones, and no-break and wide spaces.
 priv const BLANKS: str = " \t\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{202f}\u{205f}\u{3000}"
 
+/// Bytes of a blank at `i` (ASCII, or the Unicode spaces people paste), 0 when none.
+priv fn blank_at(s: str, i: u64) -> u64 {
+    if i >= s.len() { return 0 }
+    let b = s.byte(i)
+    if b == ' ' || b == '\t' { return 1 }
+    if b == 0xc2 && i + 1 < s.len() && s.byte(i + 1) == 0xa0 { return 2 }
+    if i + 2 < s.len() {
+        let b1 = s.byte(i + 1)
+        let b2 = s.byte(i + 2)
+        if b == 0xe1 && b1 == 0x9a && b2 == 0x80 { return 3 }
+        if b == 0xe2 && b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8a) || b2 == 0xaf) { return 3 }
+        if b == 0xe2 && b1 == 0x81 && b2 == 0x9f { return 3 }
+        if b == 0xe3 && b1 == 0x80 && b2 == 0x80 { return 3 }
+    }
+    0
+}
+
 /// The key in lower case and the value of a line. `Disallow /p` is read as `Disallow: /p`.
 priv fn robots_line(raw: str) -> (str, str) {
     let line = std.text.trim_matches(raw[..(raw.find("#") ?? raw.len())].clone(), BLANKS)
     let end: u64 = 0
-    while end < line.len() && line.byte(end) != ':' && line.byte(end) != ' ' && line.byte(end) != '\t' { end += 1 }
+    while end < line.len() && line.byte(end) != ':' && blank_at(line, end) == 0 { end += 1 }
     let at = end
-    while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') { at += 1 }
+    while at < line.len() {
+        let n = blank_at(line, at)
+        if n == 0 { break }
+        at += n
+    }
     if at < line.len() && line.byte(at) == ':' { at += 1 }
     let val = line[at..].clone().trim_matches(BLANKS)
     (std.text.lower(line[..end]), val)
@@ -238,6 +276,7 @@ priv fn robots_match(pattern: str, path: str) -> bool {
 
 /// `target` is the path with its query.
 pub fn robots_allowed(r: Robots, target: str) -> bool {
+    if r.deny_all { return false }
     if r.rules.disallow.len() == 0 && r.kin.disallow.len() == 0 { return true }
     let path = robots_form(target, false)
     rules_allow(r.rules, path) && rules_allow(r.kin, path)
@@ -264,10 +303,36 @@ pub fn filter_target(u: str) -> str {
     p.path.clone()
 }
 
-pub fn load_robots(origin: str) -> Robots needs { Web } {
-    let r = fetch("$origin/robots.txt", 10_000) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return Robots {} }
-    if !r.is_ok() { return Robots {} }
-    parse_robots(body_text(mut r) ?? "")
+/// robots.txt, following redirects only while they stay on the same host and port (an http to
+/// https move on the same name is fine). A 4xx allows everything; 429, 5xx or a read/network
+/// failure denies everything, the safe reading of RFC 9309.
+pub fn load_robots(origin: str) -> Robots needs { Web, http.HostLookup } {
+    let seed = std.url.parse(origin) catch { std.Malformed { .. } => return Robots { deny_all: true } }
+    let start = "$origin/robots.txt"
+    let at = start.clone()
+    let home = host_key(origin)
+    let hops: u64 = 0
+    loop {
+        let u = std.url.parse(at) catch { std.Malformed { .. } => return Robots { deny_all: true } }
+        if u.scheme != "http" && u.scheme != "https" { return Robots { deny_all: true } }
+        if hops > 0 && (host_key(at) != home || url_port(at) != seed.port) { return Robots { deny_all: true } }
+        let r = Web.send(request(at, 10_000), false) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return Robots { deny_all: true } }
+        let st = r.status
+        if st >= 200 && st < 300 {
+            let .Some(text) = body_text(mut r) else { return Robots { deny_all: true } }
+            return parse_robots(text)
+        }
+        if st >= 300 && st < 400 {
+            if hops >= HOPS_MAX { return Robots { deny_all: true } }
+            let loc = r.header("Location") ?? return Robots { deny_all: true }
+            at = (std.url.resolve(at, loc) catch { std.Malformed { .. } => return Robots { deny_all: true } }).href()
+            hops += 1
+            continue
+        }
+        if st == 429 || st >= 500 { return Robots { deny_all: true } }
+        return Robots {}
+    }
+    Robots { deny_all: true }
 }
 
 /// A sitemap. One on another site, such as a CDN, is read only over https and never from a private
@@ -276,68 +341,225 @@ priv fn pause_ns(ns: u64) needs { std.sys.Clock } {
     if ns > 0 { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }) }
 }
 
-priv fn fetch_sitemap(url: str, domain: str, delay_ms: u64) -> Option<http.ClientResponse> needs { Web, http.HostLookup, std.sys.Clock } {
-    let at = url.clone()
-    for _ in 0..(HOPS_MAX + 1) {
-        let u = std.url.parse(at) catch { std.Malformed { .. } => return .None }
-        if u.scheme != "http" && u.scheme != "https" { return .None }
-        if site_domain(host_key(at)) != domain && (u.scheme != "https" || is_private_url(at)) { return .None }
-        pause_ns(delay_ms * 1_000_000)
-        let r = Web.send(request(at, 15_000), false) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
-        if r.is_ok() { return .Some(r) }
-        if r.status < 300 || r.status >= 400 { return .None }
-        at = (std.url.resolve(at, r.header("Location") ?? "") catch { std.Malformed { .. } => return .None }).href()
+/// A sitemap's text; `.xml.gz` files come as raw gzip.
+priv fn sitemap_text(mut r: http.ClientResponse) -> str {
+    let b = r.bytes()
+    if b.len > 2 && b[0] == 0x1f && b[1] == 0x8b {
+        let raw = std.compress.gzip.decompress(b, MAX_BODY * 2) catch {
+            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => return ""
+        }
+        return std.text.from_utf8_lossy(raw.view_of())
     }
-    .None
+    body_text(mut r) ?? ""
 }
 
-/// URLs from the site's sitemaps, following sitemap indexes, up to `cap`.
-pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64, delay_ms: u64) -> Vec<str> needs { Web, http.HostLookup, std.sys.Clock } {
+/// A sitemap, staying on the site's domain and port (a CDN on another domain is read only over
+/// https and never from a private address). A 429 or 503 with a short Retry-After is waited once
+/// within `budget_ms`; anything else is given up. Returns the reply and the ms spent waiting.
+priv fn fetch_sitemap(url: str, domain: str, seed_port: Option<u16>, delay_ms: u64, budget_ms: u64) -> (Option<http.ClientResponse>, u64) needs { Web, http.HostLookup, std.sys.Clock } {
+    let at = url.clone()
+    let spent: u64 = 0
+    let retried = false
+    let hops: u64 = 0
+    loop {
+        let u = std.url.parse(at) catch { std.Malformed { .. } => return (.None, spent) }
+        if u.scheme != "http" && u.scheme != "https" { return (.None, spent) }
+        if site_domain(host_key(at)) == domain {
+            if url_port(at) != seed_port { return (.None, spent) }
+        } else if u.scheme != "https" || is_private_url(at) { return (.None, spent) }
+        pause_ns(delay_ms * 1_000_000)
+        let r = Web.send(request(at, 15_000), false) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return (.None, spent) }
+        if r.status == 429 || r.status == 503 {
+            if !retried {
+                if retry_wait(r) is .Some(wait) {
+                    let wait_ms = wait * 1000
+                    if wait_ms == 0 || spent + wait_ms <= budget_ms {
+                        if wait_ms > 0 { pause_ns(wait_ms * 1_000_000) }
+                        spent += wait_ms
+                        retried = true
+                        continue
+                    }
+                }
+            }
+            return (.None, spent)
+        }
+        if r.is_ok() { return (.Some(r), spent) }
+        if r.status < 300 || r.status >= 400 { return (.None, spent) }
+        if hops >= HOPS_MAX { return (.None, spent) }
+        let loc = r.header("Location") ?? return (.None, spent)
+        at = (std.url.resolve(at, loc) catch { std.Malformed { .. } => return (.None, spent) }).href()
+        hops += 1
+        retried = false
+    }
+    (.None, spent)
+}
+
+/// How many addresses are taken from sitemaps in all, whatever they are for.
+pub const SITEMAP_MAX: u64 = 50_000
+
+/// URLs from the site's sitemaps, following sitemap indexes, up to `cap` that `wanted` accepts.
+/// Unwanted addresses never spend the cap or SITEMAP_MAX. Also returns ms spent on Retry-After.
+@inline
+pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64, delay_ms: u64, wanted: |str| -> bool, retry_budget_ms: u64) -> (Vec<str>, u64) needs { Web, http.HostLookup, std.sys.Clock } {
     let domain = site_domain(host_key(origin))
+    let seed = std.url.parse(origin) catch { std.Malformed { .. } => return ([], 0) }
+    let seed_port = seed.port
     let queue: Vec<str> = extra.clone()
     queue.push("$origin/sitemap.xml")
     let seen_files: Set<str> = []
     let out: Vec<str> = []
+    let spent: u64 = 0
     let qi: u64 = 0
-    while qi < queue.len() && seen_files.len() < 50 && out.len() < cap {
+    while qi < queue.len() && seen_files.len() < 50 && out.len() < cap && out.len() < SITEMAP_MAX {
         let sm = queue[qi].clone()
         qi += 1
         if !seen_files.insert(sm.clone()) { continue }
-        let .Some(r) = fetch_sitemap(sm, domain, delay_ms) else { continue }
-        let xml = body_text(mut r) ?? ""
+        let (got, used) = fetch_sitemap(sm, domain, seed_port, delay_ms, retry_budget_ms - spent)
+        spent += used
+        let .Some(r) = got else { continue }
+        let xml = sitemap_text(mut r)
         let is_index = xml.contains("<sitemapindex")
         for u in move locs(xml) {
-            if is_index { if queue.len() < 1000 { queue.push(u) } } else if out.len() < cap { out.push(u) }
+            if is_index { if queue.len() < 1000 { queue.push(u) } } else if out.len() < cap && out.len() < SITEMAP_MAX {
+                if wanted(u) { out.push(u) }
+            }
         }
     }
-    out
+    (out, spent)
+}
+
+/// URL filters. `*` matches any run of characters, `/` and `?` included; everything else is
+/// literal and the whole text must match. Case does not matter.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p = std.text.lower(pattern)
+    let t = std.text.lower(text)
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_p: u64 = 0
+    let star_t: u64 = 0
+    let has_star = false
+    while ti < t.len() {
+        if pi < p.len() && p.byte(pi) == '*' {
+            has_star = true
+            star_p = pi
+            star_t = ti
+            pi += 1
+        } else if pi < p.len() && p.byte(pi) == t.byte(ti) {
+            pi += 1
+            ti += 1
+        } else if has_star {
+            pi = star_p + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p.byte(pi) == '*' { pi += 1 }
+    pi == p.len()
+}
+
+/// Whether a URL gets through the include and exclude lists: an exclude match always rejects, and
+/// when there are includes one of them must match.
+pub fn url_passes(u: str, include: Vec<str>, exclude: Vec<str>) -> bool {
+    if include.len() == 0 && exclude.len() == 0 { return true }
+    for pat in exclude { if pattern_fits(pat, u) { return false } }
+    if include.len() == 0 { return true }
+    for pat in include { if pattern_fits(pat, u) { return true } }
+    false
+}
+
+/// Whether a pattern covers `u`, on its path and query, or on the whole URL when it starts with
+/// http (in any case).
+priv fn pattern_fits(pat: str, u: str) -> bool {
+    // Both in one spelling: links have their accents and spaces encoded, patterns may not.
+    let p = robots_form(pat, true)
+    let whole = std.text.lower(pat).starts_with("http")
+    let t = robots_form(if whole { u.clone() } else { filter_target(u) }, true)
+    if glob_match(p, t) { return true }
+    // Links are kept without their final slash: `/guide/*` and `/guide/` are for `/guide` too.
+    let q = t.find("?") ?? t.len()
+    !t[..q].ends_with("/") && glob_match(p, "${t[..q]}/${t[q..]}")
+}
+
+/// What `map` leaves out or changes.
+pub struct MapOpts {
+    pub ignore_robots: bool = false,
+    /// List robots-disallowed URLs too, as 0.3.x did.
+    pub respect_robots: bool = false,
+    pub include: Vec<str> = [],
+    pub exclude: Vec<str> = [],
+    pub no_sitemap: bool = false,
+}
+
+/// Whether `map` lists `key`, a canonical URL.
+priv fn map_wants(key: str, home: str, domain: str, seed_port: Option<u16>, needle: str, robots: Robots, mo: MapOpts) -> bool {
+    if !(key.starts_with("http://") || key.starts_with("https://")) { return false }
+    let host = host_key(key)
+    if host != home && site_domain(host) != domain { return false }
+    if url_port(key) != seed_port { return false }
+    if needle.len() > 0 && !std.text.lower(key).contains(needle) { return false }
+    if mo.respect_robots && !mo.ignore_robots && !robots_allowed(robots, filter_target(key)) { return false }
+    url_passes(key, mo.include, mo.exclude)
+}
+
+/// The start page of `map`, following redirects only within the site's domain and port, and
+/// obeying the robots.txt of each origin it touches. Status 0 when there is none.
+priv fn fetch_allowed(start: str, robots: Robots, ignore_robots: bool, domain: str, seed_port: Option<u16>, seed_origin: str) -> http.ClientResponse needs { Web, http.HostLookup } {
+    let none = http.ClientResponse { status: 0 }
+    let at = start.clone()
+    let hops: u64 = 0
+    loop {
+        let u = std.url.parse(at) catch { std.Malformed { .. } => return none }
+        if u.scheme != "http" && u.scheme != "https" { return none }
+        if site_domain(host_key(at)) != domain || url_port(at) != seed_port { return none }
+        if !ignore_robots {
+            let origin = u.origin()
+            let rbt = if origin == seed_origin { robots } else { load_robots(origin) }
+            if !robots_allowed(rbt, filter_target(at)) { return none }
+        }
+        let r = Web.send(request(at, 30_000), false) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return none }
+        if r.is_ok() || r.status < 300 || r.status >= 400 { return r }
+        if hops >= HOPS_MAX { return none }
+        let loc = r.header("Location") ?? return none
+        let next = std.url.resolve(at, loc) catch { std.Malformed { .. } => return none }
+        at = next.href()
+        hops += 1
+    }
+    none
 }
 
 /// URLs from the site's sitemaps plus the links on the start page, subdomains included.
-pub fn map_site(start: str, limit: u64, search: str) -> Vec<str> needs { Web, http.HostLookup, std.sys.Clock } {
+/// robots.txt is obeyed for fetching the start page and sitemaps; whether its Disallow rules
+/// filter the listed URLs is opt-in (--respect-robots), so the default stays as in 0.3.x.
+pub fn map_site(start: str, limit: u64, search: str, mo: MapOpts) -> Vec<str> needs { Web, http.HostLookup, std.sys.Clock } {
     let seed = std.url.parse(start) catch { std.Malformed { .. } => return [] }
     let origin = seed.origin()
     let home = host_key(start)
     let domain = site_domain(home)
-    let robots = load_robots(origin)
-    let candidates = sitemap_urls(origin, robots.sitemaps, limit * 2, 0)
-    let r = fetch(start, 30_000) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => http.ClientResponse { status: 0 } }
+    let seed_port = seed.port
+    let robots = if mo.ignore_robots && mo.no_sitemap { Robots {} } else { load_robots(origin) }
+    let needle = std.text.lower(search)
+    let candidates: Vec<str> = []
+    if !mo.no_sitemap {
+        let (sm, _) = sitemap_urls(origin, robots.sitemaps, limit * 2, 0, |u: str| -> bool {
+            map_wants(canonical(u), home, domain, seed_port, needle, robots, mo.clone())
+        }, 30_000)
+        for x in sm { candidates.push(x.clone()) }
+    }
+    let r = fetch_allowed(start, robots, mo.ignore_robots, domain, seed_port, origin)
     if r.is_ok() {
         let final_url = if r.url.len() > 0 { r.url.clone() } else { start.clone() }
         candidates.push(final_url.clone())
         let page = to_markdown(body_text(mut r) ?? "", final_url, false)
         for l in page.links { candidates.push(l.clone()) }
     }
-    let needle = std.text.lower(search)
     let seen: Set<str> = []
     let out: Vec<str> = []
     for c in candidates {
-        if !(c.starts_with("http://") || c.starts_with("https://")) { continue }
-        let host = host_key(c)
-        if host != home && site_domain(host) != domain { continue }
         let key = canonical(c)
         if key.len() == 0 { continue }
-        if needle.len() > 0 && !std.text.lower(key).contains(needle) { continue }
+        if !map_wants(key, home, domain, seed_port, needle, robots, mo) { continue }
         if seen.insert(key.clone()) {
             out.push(key)
             if out.len() >= limit { break }
@@ -385,6 +607,11 @@ pub struct CrawlOpts {
     pub per_domain: u64 = 64
     /// Total ms a crawl may spend waiting out Retry-After in all.
     pub retry_budget_ms: u64 = 30_000
+    /// URL filters (see glob_match): excludes win, includes must match when present.
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = []
+    /// Do not read sitemaps.
+    pub no_sitemap: bool = false
 }
 
 pub struct CrawlPage {
@@ -405,7 +632,7 @@ pub struct CrawlOutcome {
 
 priv fn in_scope(u: str, seed_host: str, seed_path: str, prefix: str, entire: bool) -> bool {
     if !(u.starts_with("http://") || u.starts_with("https://")) { return false }
-    if host_key(u) != seed_host { return false }
+    if host_authority(u) != seed_host { return false }
     let path = url_path(u)
     if skipped_extension(path) { return false }
     if entire { return true }
@@ -579,6 +806,7 @@ priv fn sift(links: Vec<str>, s: Site) -> (Vec<str>, Vec<str>) {
         if !in_scope(l, s.host, s.path, s.prefix, s.o.entire_domain) { continue }
         let k = canonical(l)
         if k.len() == 0 { continue }
+        if !url_passes(k, s.o.include, s.o.exclude) { continue }
         // The link as written, and as it will be asked for, without its final slash.
         if robots_allowed(s.robots, filter_target(l)) && robots_allowed(s.robots, filter_target(k)) { keep.push(k) } else { blocked.push(k) }
     }
@@ -648,6 +876,8 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
         let (keep, blocked) = sift(fresh, s)
         if v.redirect.len() > 0 && job.hops >= HOPS_MAX { v = Visit { error: "${job.url}: more than $HOPS_MAX redirects" } }
         let hop_ok = v.redirect.len() > 0 && in_scope(v.redirect, s.host, s.path, s.prefix, s.o.entire_domain)
+            // Depth 0 is the start page, wherever it has moved to: the filters are not for it.
+            && (job.depth == 0 || url_passes(canonical(v.redirect), s.o.include, s.o.exclude))
         m.with { mut f =>
             f.active -= 1
             if v.error.len() > 0 { f.errors.push(v.error.clone()) }
@@ -680,12 +910,23 @@ pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.Ho
     // robots.txt can ask for a longer pause than the caller did, up to 30 s.
     let delay_ms = std.num.max(o.delay_ms, robots.delay_ms)
     let notice = if delay_ms > o.delay_ms { "robots.txt asks for a $delay_ms ms pause between requests; using it" } else { "" }
-    let s = Site { host: host_key(start), path: seed.path.clone(), prefix: scope_prefix(seed.path), robots, o: o.clone(), delay_ns: delay_ms * 1_000_000 }
+    let s = Site { host: host_authority(start), path: seed.path.clone(), prefix: scope_prefix(seed.path), robots, o: o.clone(), delay_ns: delay_ms * 1_000_000 }
     let f = Frontier { raw: [], visited: [] }
     f.visited.insert(canonical(start))
     // The start page is asked about like any other.
     if robots_allowed(s.robots, filter_target(start)) { f.jobs.push(Job { url: start.clone() }) } else { f.blocked.push(start.clone()) }
-    let (keep, blocked) = sift(sitemap_urls(origin, extra, o.limit * 4, delay_ms), s)
+    // A sitemap seed is one link deep, so depth 0 never follows one.
+    let keep: Vec<str> = []
+    let blocked: Vec<str> = []
+    if !o.no_sitemap && o.max_depth >= 1 {
+        let (sm, spent) = sitemap_urls(origin, extra, o.limit * 4, delay_ms, |u: str| -> bool {
+            in_scope(u, s.host, s.path, s.prefix, o.entire_domain) && url_passes(canonical(u), o.include, o.exclude)
+        }, o.retry_budget_ms)
+        f.retry_used_ms = spent
+        let (k0, b0) = sift(sm, s)
+        keep = k0
+        blocked = b0
+    }
     // The pages take turns after the sitemaps, not on top of them.
     f.next_ns = std.sys.Clock.now() + delay_ms * 1_000_000
     for k in keep { if f.visited.insert(k.clone()) { f.jobs.push(Job { url: k.clone(), depth: 1 }) } }
