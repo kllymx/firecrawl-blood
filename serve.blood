@@ -58,8 +58,8 @@ pub fn host_name(authority: str) -> str {
 /// `"js": true`, or a `waitFor` in milliseconds, asks for the browser. Only a server started with
 /// `--js` has one: without it `waitFor` is ignored, as it always was, and `"js": true` is an error.
 priv fn js_wanted(v: std.json.Value) -> JsOpts needs { Browser } fails { NoJs } {
-    let asked = (v.get("js") catch { _ => std.json.Value.Null }).as_bool() ?? false
-    let wait_ms = (v.get("waitFor") catch { _ => std.json.Value.Null }).as_u64() ?? 0
+    let asked = (v.get("js") catch { NotFound { .. } => std.json.Value.Null }).as_bool() ?? false
+    let wait_ms = (v.get("waitFor") catch { NotFound { .. } => std.json.Value.Null }).as_u64() ?? 0
     if !Browser.available() {
         if asked { fail NoJs {} }
         return JsOpts {}

@@ -101,13 +101,13 @@ pub struct BrowserSetup { pub exe: str, pub tmp: str, pub problem: str, pub memo
 /// `p` from the root, for programs that start in another directory.
 pub fn whole_path(p: str) -> str needs { std.sys.Fs } {
     if p.len() == 0 || p.starts_with("/") { return p.clone() }
-    let here = std.sys.Fs.resolve(".") catch { _ => return p.clone() }
+    let here = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return p.clone() }
     "$here/$p"
 }
 
 /// The origin of `url`, or nothing when it is not a URL.
 pub fn origin_of(url: str) -> str {
-    let u = std.url.parse(url) catch { _ => return "" }
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return "" }
     u.origin()
 }
 
@@ -204,7 +204,7 @@ priv fn ask_request(a: Ask) -> Option<http.ClientRequest> {
     for h in a.headers {
         if own_header(h.name) { continue }
         let v = std.text.from_utf8_lossy(h.value.view_of())
-        r = r.clone().with_header(h.name, v) catch { _ => r }
+        r = r.clone().with_header(h.name, v) catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => r }
     }
     if a.body.len() > 0 { r = r.with_bytes_body(a.body.clone()) }
     .Some(r)
@@ -302,7 +302,7 @@ priv fn read_ask(params: std.json.Value, session: str) -> (Ask, str, str) {
         if rq.get_view("postDataEntries") is .Some(es) {
             for i in 0..es.len() {
                 let .Some(e) = es.at_view(i) else { continue }
-                let part = std.enc.base64_decode_vec(std.bytes.of_str(field(e, "bytes")), std.enc.Base64.Standard) catch { _ => continue }
+                let part = std.enc.base64_decode_vec(std.bytes.of_str(field(e, "bytes")), std.enc.Base64.Standard) catch { std.Malformed { .. } => continue }
                 for b in part { a.body.push(b) }
             }
         }
@@ -411,7 +411,7 @@ priv fn Load.next(mut l: Load) -> Option<std.json.Value> {
         let n = l.inbox.len()
         let z = std.bytes.find(l.inbox.view_of(), l.scanned, n, b"\x00")
         if z >= n { l.scanned = n; return .None }
-        let v = std.json.Value.parse_bytes(l.inbox.view_of()[0..z]) catch { _ => std.json.Value.Null }
+        let v = std.json.Value.parse_bytes(l.inbox.view_of()[0..z]) catch { std.json.Bad { .. } => std.json.Value.Null }
         l.inbox.consume(z + 1)
         l.scanned = 0
         if !v.is_null() { return .Some(v) }
@@ -509,7 +509,7 @@ pub fn Load.event(mut l: Load, v: std.json.Value, follow: bool) needs { std.sys.
         a.turn = l.documents
         l.loaded_at = 0
     }
-    let origin = (std.url.parse(a.url) catch { _ => { let _ = l.queue(fail_command(a.id, "BlockedByClient"), session); return } }).origin()
+    let origin = (std.url.parse(a.url) catch { std.Malformed { .. } => { let _ = l.queue(fail_command(a.id, "BlockedByClient"), session); return } }).origin()
     a.main = main
     a.open = l.home.len() > 0 && origin == l.home
     l.waiting.push(move a)
@@ -560,7 +560,7 @@ priv fn shows(r: http.ClientResponse) -> bool {
 priv fn bad_redirect(r: http.ClientResponse) -> str {
     if r.status < 300 || r.status >= 400 { return "" }
     let to = r.header("Location") ?? return ""
-    let u = std.url.resolve(r.url, to) catch { _ => return "a redirect to something that is not a URL" }
+    let u = std.url.resolve(r.url, to) catch { std.Malformed { .. } => return "a redirect to something that is not a URL" }
     if u.scheme == "http" || u.scheme == "https" { "" } else { "a redirect must stay http or https" }
 }
 
@@ -642,7 +642,7 @@ priv fn Load.call(mut l: Load, mut c: std.sys.IoChild, body: str, session: str, 
             if v.get_view("id") is .Some(got) {
                 if (got.as_u64() ?? 0) != id { continue }
                 if v.get_view("error") is .Some(e) { fail js_fail("the browser refused a command: ${field(e, "message")}") }
-                return v.get("result") catch { _ => std.json.Value.Null }
+                return v.get("result") catch { NotFound { .. } => std.json.Value.Null }
             }
             // A dialog would hold the page, and with it the answer.
             if field(v, "method") == "Page.javascriptDialogOpening" {
@@ -662,11 +662,11 @@ priv fn group_memory(pgid: u32) -> u64 needs { std.sys.Fs } {
     for e in std.sys.Fs.list("/proc") ?? [] {
         let b = e.name.byte(0)
         if b < '0' || b > '9' { continue }
-        let st = std.sys.Fs.read_text("/proc/${e.name}/stat") catch { _ => continue }
+        let st = std.sys.Fs.read_text("/proc/${e.name}/stat") catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
         let close = st.rfind(")") ?? continue
         let f = st[(close + 1)..].trim().split(" ")
         if f.len() < 3 || f[2] != want { continue }
-        let sm = (std.sys.Fs.read_text("/proc/${e.name}/statm") catch { _ => continue }).split(" ")
+        let sm = (std.sys.Fs.read_text("/proc/${e.name}/statm") catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }).split(" ")
         if sm.len() < 3 { continue }
         let rss = std.num.parse_u64(sm[1]) ?? 0
         let shared = std.num.parse_u64(sm[2]) ?? 0
@@ -725,15 +725,15 @@ priv fn render_page(setup: BrowserSetup, url: str, timeout_ms: u64, wait_ms: u64
     // Ask it to leave, then make it.
     let why = ""
     if result is .Err(_) {
-        let gone = child.wait_within(200_000_000) catch { _ => .None }
+        let gone = child.wait_within(200_000_000) catch { std.sys.IoError { .. } => .None }
         if gone is .Some(_) {
             let eb = std.bytes.Bytes.new()
-            let _ = child.read_stderr_within(mut eb, 100_000_000) catch { _ => 0 }
+            let _ = child.read_stderr_within(mut eb, 100_000_000) catch { std.sys.IoError { .. } => 0 }
             why = launch_problem(std.text.from_utf8_lossy(eb.view_of()), setup.exe)
         }
     }
     child.close_stdin()
-    let _ = child.wait_within(1_500_000_000) catch { _ => .None }
+    let _ = child.wait_within(1_500_000_000) catch { std.sys.IoError { .. } => .None }
     child.abort()
     std.sys.Fs.remove_tree(dir) ?? ()
     match result {
@@ -835,7 +835,7 @@ priv fn drive(mut l: Load, mut c: std.sys.IoChild, url: str, wait_ms: u64, follo
     let html = field(l.call(mut c, "\"method\":\"DOM.getOuterHTML\",\"params\":{\"nodeId\":$node}", s, last)?, "outerHTML")
     let .Some(m) = l.main else { fail JsError { detail: "timed out" } }
     let out = m.clone()
-    out.headers.set("Content-Type", "text/html; charset=utf-8") catch { _ => () }
+    out.headers.set("Content-Type", "text/html; charset=utf-8") catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail js_fail("could not set the page content type") }
     out.body = std.bytes.of_str(html)
     out.url = if at.starts_with("http://") || at.starts_with("https://") { at } else { l.main_url.clone() }
     Rendered {
@@ -868,7 +868,7 @@ pub layer Chromium(setup: BrowserSetup, places: u64): Browser
             for _ in 0..JS_FETCHERS {
                 workers.push(fork {
                     loop {
-                        let a = jobs.recv() catch { _ => break }
+                        let a = jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
                         let _ = back.try_send(answer_ask(a))
                     }
                 })

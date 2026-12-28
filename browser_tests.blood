@@ -3,7 +3,7 @@ namespace fcb
 /// Feeds `Fetch.requestPaused` for a document or a script's request, and answers whether the
 /// request that goes out is under the command's own policy.
 priv fn paused(mut l: Load, kind: str, url: str) -> bool needs { std.sys.Clock } {
-    let v = std.json.Value.parse("{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"r\",\"frameId\":\"F\",\"resourceType\":\"$kind\",\"request\":{\"method\":\"GET\",\"url\":\"$url\",\"headers\":{}}}}") catch { _ => return true }
+    let v = std.json.Value.parse("{\"method\":\"Fetch.requestPaused\",\"params\":{\"requestId\":\"r\",\"frameId\":\"F\",\"resourceType\":\"$kind\",\"request\":{\"method\":\"GET\",\"url\":\"$url\",\"headers\":{}}}}") catch { std.json.Bad { .. } => return true }
     l.event(v, true)
     let n = l.waiting.len()
     if n == 0 { return false }
@@ -121,7 +121,7 @@ test "a move Chromium turns down gives the old page its home back" {
         accept_main(mut l, "https://example.org/", true)
         assert l.home == ""
         let id = l.next_id
-        let v = std.json.Value.parse("{\"id\":$id,\"error\":{\"message\":\"not taken\"}}") catch { _ => return }
+        let v = std.json.Value.parse("{\"id\":$id,\"error\":{\"message\":\"not taken\"}}") catch { std.json.Bad { .. } => return }
         l.event(v, true)
         assert l.main is .Some(_)
         assert l.home == "http://localhost:3000"
