@@ -14,7 +14,7 @@ priv layer Picky(any: u16, html: u16): Web {
 priv const OFF: CloudCfg = CloudCfg { on: false }
 
 test "a site that answers 404 to anyone who takes markdown is scraped, crawled and mapped" {
-    provide { Names, Picky(404, 200), std.tasks.PoolTasks } {
+    provide { Names, Picky(404, 200), std.sys.Clock.Live, PdfNone, std.tasks.PoolTasks } {
         let s = scrape_url("https://e.com/", true, 1000, OFF)
         assert s.markdown.contains("Welcome")
         assert s.data_json.contains("\"statusCode\":200")
@@ -23,7 +23,7 @@ test "a site that answers 404 to anyone who takes markdown is scraped, crawled a
     }
 }
 
-priv fn status_of(any: u16, html: u16) -> u16 {
+priv fn status_of(any: u16, html: u16) -> u16 needs { std.sys.Clock } {
     provide { Picky(any, html) } {
         let r = fetch_page("https://e.com/", 1000, true) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return 0 }
         r.status
@@ -31,19 +31,21 @@ priv fn status_of(any: u16, html: u16) -> u16 {
 }
 
 test "only a 4xx is asked about again, and only a better reply replaces it" {
-    assert status_of(406, 200) == 200
-    assert status_of(404, 302) == 302
-    assert status_of(200, 500) == 200
-    assert status_of(429, 200) == 429
-    assert status_of(503, 200) == 503
-    assert status_of(404, 410) == 404
-    assert status_of(404, 503) == 404
-    assert status_of(404, 0) == 404
-    assert status_of(0, 200) == 0
+    provide { std.sys.Clock.Live } {
+        assert status_of(406, 200) == 200
+        assert status_of(404, 302) == 302
+        assert status_of(200, 500) == 200
+        assert status_of(429, 200) == 429
+        assert status_of(503, 200) == 503
+        assert status_of(404, 410) == 404
+        assert status_of(404, 503) == 404
+        assert status_of(404, 0) == 404
+        assert status_of(0, 200) == 0
+    }
 }
 
 /// The markdown of a page of `body` bytes that came with the Content-Type `ctype`.
-priv fn read_as(ctype: str, body: Vec<u8>, gz: bool) -> str {
+priv fn read_as(ctype: str, body: Vec<u8>, gz: bool) -> str needs { std.sys.Clock, Pdf } {
     let headers = http.ClientHeaders.new()
     headers.append("Content-Type", ctype) ?? ()
     if gz { headers.append("Content-Encoding", "gzip") ?? () }
@@ -54,15 +56,17 @@ priv fn read_as(ctype: str, body: Vec<u8>, gz: bool) -> str {
 }
 
 test "a page is read in the charset its header names" {
-    assert read_as("text/html; charset=Shift_JIS", b"<p>\x88\xa2\x95\x94 \x8a\xb0</p>", false) == "阿部 寛"
-    assert read_as("text/html;charset=\"EUC-JP\"", b"<p>\xc6\xfc\xcb\xdc</p>", true) == "日本"
-    assert read_as("text/html; charset=iso-8859-1", b"<p>caf\xe9 \x93hi\x94 \x80</p>", false) == "café “hi” €"
-    assert read_as("text/html; charset=gb2312", b"<p>\xd6\xd0\xce\xc4 \x81\x30\x81\x30</p>", true) == "中文 \u{80}"
-    assert read_as("text/html; charset=big5", b"<p>\xa4\xa4\xa4\xe5 \x87\x40</p>", false) == "中文 䏰"
-    assert read_as("text/html; charset=euc-kr", b"<p>\xc7\xd1\xb1\xdb</p>", false) == "한글"
-    assert read_as("text/html; charset=windows-1251", b"<p>\xcf\xf0\xe8\xe2\xe5\xf2</p>", false) == "Привет"
-    assert read_as("text/html; charset=iso-2022-jp", b"<p>\x1b$BF|K\\\x1b(B</p>", false) == "日本"
-    assert read_as("text/plain; charset=koi8-r", b"\xf0\xd2\xc9\xd7\xc5\xd4", false) == "Привет"
+    provide { std.sys.Clock.Live, PdfNone } {
+        assert read_as("text/html; charset=Shift_JIS", b"<p>\x88\xa2\x95\x94 \x8a\xb0</p>", false) == "阿部 寛"
+        assert read_as("text/html;charset=\"EUC-JP\"", b"<p>\xc6\xfc\xcb\xdc</p>", true) == "日本"
+        assert read_as("text/html; charset=iso-8859-1", b"<p>caf\xe9 \x93hi\x94 \x80</p>", false) == "café “hi” €"
+        assert read_as("text/html; charset=gb2312", b"<p>\xd6\xd0\xce\xc4 \x81\x30\x81\x30</p>", true) == "中文 \u{80}"
+        assert read_as("text/html; charset=big5", b"<p>\xa4\xa4\xa4\xe5 \x87\x40</p>", false) == "中文 䏰"
+        assert read_as("text/html; charset=euc-kr", b"<p>\xc7\xd1\xb1\xdb</p>", false) == "한글"
+        assert read_as("text/html; charset=windows-1251", b"<p>\xcf\xf0\xe8\xe2\xe5\xf2</p>", false) == "Привет"
+        assert read_as("text/html; charset=iso-2022-jp", b"<p>\x1b$BF|K\\\x1b(B</p>", false) == "日本"
+        assert read_as("text/plain; charset=koi8-r", b"\xf0\xd2\xc9\xd7\xc5\xd4", false) == "Привет"
+    }
 }
 
 test "a page is read in the charset it names itself, when its header names none that is known" {
@@ -74,32 +78,40 @@ test "a page is read in the charset it names itself, when its header names none 
         "<meta name=\"description\" content=\"the euc-jp charset=euc-jp\"><meta charset=\"sjis\">",
         "<?xml version=\"1.0\" encoding=\"Shift_JIS\"?>",
     ]
-    for h in heads {
-        let page = std.bytes.of_str(h)
-        page.push_bytes(sjis)
-        assert read_as("text/html", page, false) == "日本"
-        assert read_as("text/html; charset=nonsense", page, true) == "日本"
-        // The header has the last word.
-        assert read_as("text/html; charset=windows-1252", page, false) == "“ú–{"
+    provide { std.sys.Clock.Live, PdfNone } {
+        for h in heads {
+            let page = std.bytes.of_str(h)
+            page.push_bytes(sjis)
+            assert read_as("text/html", page, false) == "日本"
+            assert read_as("text/html; charset=nonsense", page, true) == "日本"
+            // The header has the last word.
+            assert read_as("text/html; charset=windows-1252", page, false) == "“ú–{"
+        }
     }
 }
 
 test "a byte-order mark outranks the header, and does not reach the text" {
-    assert read_as("text/html; charset=shift_jis", b"\xef\xbb\xbf<p>\xe6\x97\xa5\xe6\x9c\xac</p>", false) == "日本"
-    assert read_as("text/html", b"\xff\xfe<\x00p\x00>\x00\xe5\x65\x2c\x67", false) == "日本"
-    assert read_as("text/plain", b"\xfe\xff\x65\xe5\x67\x2c", false) == "日本"
+    provide { std.sys.Clock.Live, PdfNone } {
+        assert read_as("text/html; charset=shift_jis", b"\xef\xbb\xbf<p>\xe6\x97\xa5\xe6\x9c\xac</p>", false) == "日本"
+        assert read_as("text/html", b"\xff\xfe<\x00p\x00>\x00\xe5\x65\x2c\x67", false) == "日本"
+        assert read_as("text/plain", b"\xfe\xff\x65\xe5\x67\x2c", false) == "日本"
+    }
 }
 
 test "UTF-8 is still the default, and plain text about charsets is not a page that names one" {
-    assert read_as("text/html", b"<p>\xe6\x97\xa5\xe6\x9c\xac</p>", true) == "日本"
-    assert read_as("text/html", b"<meta charset=utf-16><p>\xe6\x97\xa5\xe6\x9c\xac</p>", false) == "日本"
-    assert read_as("text/html; charset=utf-8", b"<meta charset=shift_jis><p>\xe6\x97\xa5\xff</p>", false) == "日\u{fffd}"
-    assert read_as("text/markdown", b"`<meta charset=big5>` \xe6\x97\xa5", false) == "`<meta charset=big5>` 日"
+    provide { std.sys.Clock.Live, PdfNone } {
+        assert read_as("text/html", b"<p>\xe6\x97\xa5\xe6\x9c\xac</p>", true) == "日本"
+        assert read_as("text/html", b"<meta charset=utf-16><p>\xe6\x97\xa5\xe6\x9c\xac</p>", false) == "日本"
+        assert read_as("text/html; charset=utf-8", b"<meta charset=shift_jis><p>\xe6\x97\xa5\xff</p>", false) == "日\u{fffd}"
+        assert read_as("text/markdown", b"`<meta charset=big5>` \xe6\x97\xa5", false) == "`<meta charset=big5>` 日"
+    }
 }
 
 test "a stray lead byte does not swallow the tag after it" {
-    for c in ["shift_jis", "euc-jp", "gbk", "big5", "euc-kr"] {
-        let md = read_as("text/html; charset=$c", b"<p>one\x88</p><p>two</p>", false)
-        assert md == "one\u{fffd}\n\ntwo"
+    provide { std.sys.Clock.Live, PdfNone } {
+        for c in ["shift_jis", "euc-jp", "gbk", "big5", "euc-kr"] {
+            let md = read_as("text/html; charset=$c", b"<p>one\x88</p><p>two</p>", false)
+            assert md == "one\u{fffd}\n\ntwo"
+        }
     }
 }

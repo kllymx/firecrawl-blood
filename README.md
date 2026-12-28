@@ -36,11 +36,11 @@ The Scrape API hit **10,993 pages/s** on saved pages served from memory with 64 
 
 ![Scrape API on saved pages: Blood 10,993 pages per second, Rust Local 980. Live docs crawl: Blood 5.1 seconds, Rust Local 5.9.](media/benchmarks.png)
 
-This compares two implementations, not two languages. `fcb` has a simpler HTML cleaner and returns less metadata. It doesn't render JavaScript, parse PDFs locally or support search. [Full results, tradeoffs and scripts](BENCHMARKS.md).
+This compares two implementations, not two languages. `fcb` has a simpler HTML cleaner and returns less metadata. It doesn't render JavaScript. PDFs are read locally only when `--pdf` is passed and `pdftotext` (poppler-utils) is installed. [Full results, tradeoffs and scripts](BENCHMARKS.md).
 
 ## Install
 
-Blood is pre-alpha and its TLS stack is unaudited. Use public pages only. **Cloud fallback is on by default.** `scrape` and `serve` may send the full URL to Firecrawl Cloud on retry. The examples below turn it off. Read the [safety notes](GUIDE.md#safety) before using it.
+Blood is pre-alpha and its TLS stack is unaudited. Use public pages only. **Cloud fallback is on by default.** `scrape` and `serve` may send the full URL to Firecrawl Cloud on retry. The examples below turn it off. With `--pdf`, poppler's `pdftotext` parses untrusted PDF files (see [PDFs](GUIDE.md#pdfs)). Read the [safety notes](GUIDE.md#safety) before using it.
 
 Download the file for your platform and `SHA256SUMS` from [the v0.3.1 release](https://github.com/kllymx/firecrawl-blood/releases/tag/v0.3.1). [What changed](CHANGELOG.md). No Blood compiler or API key is needed for the local demo.
 
@@ -90,10 +90,13 @@ There is no Windows or Intel Mac download. fcb does [build and run on Windows](G
 ```sh
 export FIRECRAWL_CLOUD=off
 ./fcb scrape https://example.com --markdown
+./fcb scrape https://example.com/report.pdf --pdf --markdown
 ./fcb crawl https://docs.firecrawl.dev --limit 10 --out docs
 ./fcb map https://docs.firecrawl.dev --limit 10
 ./fcb serve --port 3002
 ```
+
+PDFs are opt-in: add `--pdf` to `scrape`, `crawl` or `serve` to convert them locally with `pdftotext -layout`. Without it, they keep the 0.3.1 behaviour (handed to the cloud fallback when possible).
 
 `serve` starts a local scrape API on `127.0.0.1`. See the [CLI and Python SDK examples](GUIDE.md#use), [build from source](GUIDE.md#build-from-source) or read the [limits](GUIDE.md#limits).
 

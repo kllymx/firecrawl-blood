@@ -4,16 +4,21 @@ namespace fcb
 priv const HELP: str = "fcb ${VERSION}: Firecrawl Local's scrape, crawl and map, rebuilt in Blood.
 
 usage:
-  fcb scrape <url>... [--markdown] [--full-page] [--timeout MS] [--public-only]
+  fcb scrape <url>... [--markdown] [--full-page] [--timeout MS] [--public-only] [--pdf]
   fcb crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--concurrency N]
-                  [--out DIR] [--ignore-robots] [--full-page] [--public-only]
+                  [--out DIR] [--ignore-robots] [--full-page] [--public-only] [--timeout MS] [--pdf]
   fcb map <url> [--limit N] [--search TEXT] [--public-only]
-  fcb serve [--port 3002] [--allow-private] [--allowed-host NAME]...
+  fcb serve [--port 3002] [--allow-private] [--allowed-host NAME]... [--timeout MS] [--pdf]
                   POST /v2/scrape on 127.0.0.1
 
-Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried
-through Firecrawl cloud, as Firecrawl Local does. FIRECRAWL_CLOUD=off turns that off;
-FIRECRAWL_API_KEY uses your account instead of the keyless tier. Private addresses are never sent.
+PDFs are opt-in: with --pdf, scrape, crawl and serve turn PDFs into text with
+pdftotext -layout (poppler-utils; FCB_PDFTOTEXT=/path chooses it). Without --pdf they
+are left to the cloud fallback as in 0.3.1. --timeout (30 s by default) is the whole
+budget for a page: HTTP, decompression, PDF conversion and the cloud retry.
+Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs when --pdf is off
+or pdftotext cannot read them) are retried through Firecrawl cloud, as Firecrawl Local
+does. FIRECRAWL_CLOUD=off turns that off; FIRECRAWL_API_KEY uses your account instead
+of the keyless tier. Private addresses are never sent.
 "
 
 priv struct Args {
@@ -25,6 +30,7 @@ priv struct Args {
     allow_private: bool = false
     allowed_hosts: Vec<str> = []
     timeout_ms: u64 = 30_000
+    pdf: bool = false
     limit: u64 = 0
     max_depth: u64 = 1000000
     entire_domain: bool = false
@@ -75,6 +81,7 @@ priv fn parse_args(argv: Vec<str>) -> Args {
         else if x == "--allow-private" { a.allow_private = true }
         else if x == "--entire-domain" { a.entire_domain = true }
         else if x == "--ignore-robots" { a.ignore_robots = true }
+        else if x == "--pdf" { a.pdf = true }
         else if x == "--json" { }
         else if (x == "--timeout") && has_next { a.timeout_ms = num_flag(mut a, x, next, MS_MAX); i += 1 }
         else if (x == "--limit" || x == "-l") && has_next { a.limit = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
@@ -100,11 +107,14 @@ priv fn say(s: str) needs { std.sys.Stdio } {
 pub fn envelope(s: Scraped) -> str {
     if s.ok {
         let out = "{\"success\":true,\"data\":"
-        if s.warning.len() > 0 {
+        if s.blocked || s.warning.len() > 0 {
             let d = s.data_json.trim()
             out.push(d[..(d.len() - 1)])
-            out.push(",\"blocked\":true,\"warning\":")
-            out.push(std.json.encode(s.warning))
+            if s.blocked { out.push(",\"blocked\":true") }
+            if s.warning.len() > 0 {
+                out.push(",\"warning\":")
+                out.push(std.json.encode(s.warning))
+            }
             out.push("}")
         } else {
             out.push(s.data_json)
@@ -122,15 +132,15 @@ pub fn envelope(s: Scraped) -> str {
     out
 }
 
-priv fn cmd_scrape(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Env } {
+priv fn cmd_scrape(a: Args) -> u8 needs { Web, http.HostLookup, Pdf, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let cloud = cloud_cfg()
     let failed = false
     let parts: Vec<str> = []
     for u in a.targets {
         let s = scrape_url(u, !a.full, a.timeout_ms, cloud)
         if !s.ok { failed = true }
+        if s.warning.len() > 0 { std.sys.Stdio.eprintln("warning: ${s.warning}") }
         if a.markdown {
-            if s.warning.len() > 0 { std.sys.Stdio.eprintln("warning: ${s.warning}") }
             if s.ok { say(s.markdown); say("\n\n") } else { std.sys.Stdio.eprintln(s.error) }
         } else {
             parts.push(envelope(s))
@@ -162,7 +172,7 @@ priv fn cmd_map(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio } {
     0
 }
 
-priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, Pdf, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let o = CrawlOpts {
         limit: if a.limit == 0 { 100 } else { a.limit },
         max_depth: a.max_depth,
@@ -170,6 +180,8 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, st
         concurrency: std.num.min(std.num.max(a.concurrency, 1), 64),
         ignore_robots: a.ignore_robots,
         main_only: !a.full,
+        pdf: a.pdf,
+        timeout_ms: a.timeout_ms,
         want_json: a.out.len() == 0,
     }
     let t0 = std.sys.Clock.now()
@@ -177,6 +189,9 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, st
     let ms = (std.sys.Clock.now() - t0) / 1_000_000
     let cs = (ms % 1000) / 10
     let secs = if cs < 10 { "${ms / 1000}.0$cs" } else { "${ms / 1000}.$cs" }
+    for p in res.pages {
+        if p.warning.len() > 0 { std.sys.Stdio.eprintln("warning: ${one_line(p.url)}: ${p.warning}") }
+    }
     if a.out.len() > 0 {
         std.sys.Fs.make_dir_all(a.out) catch { e => { std.sys.Stdio.eprintln("${a.out}: ${std.text.show(e)}"); return 1 } }
         let slots: Vec<u64> = []
@@ -207,7 +222,8 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, st
     say("],\"data\":[")
     for k in 0..res.pages.len() {
         if k > 0 { say(",") }
-        say(with_source(res.pages[k].json, "local"))
+        let pj = with_source(res.pages[k].json, "local")
+        if res.pages[k].warning.len() > 0 { say(with_json_string(pj, "warning", res.pages[k].warning)) } else { say(pj) }
     }
     say("]}\n")
     0
@@ -225,7 +241,7 @@ priv fn cmd_file(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, Pdf, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     if a.cmd == "--version" || a.cmd == "version" { say("fcb ${VERSION}\n"); return 0 }
     if a.cmd.len() == 0 || a.cmd == "help" || a.cmd == "--help" || a.cmd == "-h" { say(HELP); return 0 }
     if a.bad.len() > 0 { std.sys.Stdio.eprintln(a.bad); say(HELP); return 2 }
@@ -234,7 +250,7 @@ priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.
     if a.cmd == "crawl" { return cmd_crawl(a) }
     if a.cmd == "map" { return cmd_map(a) }
     if a.cmd == "file" { return cmd_file(a) }
-    if a.cmd == "serve" { return cmd_serve(a.port, a.allowed_hosts) }
+    if a.cmd == "serve" { return cmd_serve(a.port, a.allowed_hosts, a.timeout_ms) }
     std.sys.Stdio.eprintln("unknown command ${a.cmd}")
     say(HELP)
     2
@@ -251,9 +267,26 @@ pub fn main() -> u8 {
             .with_allow_private_ips(if a.cmd == "serve" { a.allow_private } else { !a.public_only })
             .with_max_idle_per_host(64)
         let keychain = (std.sys.Env.var("FCB_KEYCHAIN") ?? "") == "1"
+        let setup = pdf_setup()
+        if a.pdf && a.cmd == "crawl" && setup.exe.len() == 0 {
+            std.sys.Stdio.eprintln("${setup.problem}: this crawl leaves them out")
+            a.pdf = false
+        }
+        let off = "PDFs are off (start fcb with --pdf to read them locally)"
         provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, http.Client.Reactor(cfg), Direct } {
-            if keychain || !(std.os.target() is .MacOs) { return run(a) }
-            provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter } { run(a) }
+            if keychain || !(std.os.target() is .MacOs) {
+                if a.pdf {
+                    return provide { Poppler(setup.exe.clone(), setup.problem.clone(), setup.timeout_ms, setup.max_text) } { run(a) }
+                }
+                return provide { PdfOff(off) } { run(a) }
+            }
+            provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter } {
+                if a.pdf {
+                    provide { Poppler(setup.exe.clone(), setup.problem.clone(), setup.timeout_ms, setup.max_text) } { run(a) }
+                } else {
+                    provide { PdfOff(off) } { run(a) }
+                }
+            }
         }
     }
 }

@@ -72,13 +72,27 @@ pub fn with_source(obj: str, source: str) -> str {
     out
 }
 
+/// `obj` (a JSON object) with a string member added, escaped as JSON.
+pub fn with_json_string(obj: str, key: str, value: str) -> str {
+    let t = obj.trim()
+    if !t.ends_with("}") || value.len() == 0 { return t.clone() }
+    let head = t[..(t.len() - 1)].trim().clone()
+    let out = head.clone()
+    if !head.ends_with("{") { out.push(",") }
+    out.push(std.json.encode(key))
+    out.push(":")
+    out.push(std.json.encode(value))
+    out.push("}")
+    out
+}
+
 priv fn json_field_str(v: std.json.Value, key: str) -> str {
     let f = v.get(key) catch { NotFound { .. } => return "" }
     f.as_str() ?? ""
 }
 
-/// POST /v2/scrape on Firecrawl cloud.
-pub fn cloud_scrape(url: str, main_only: bool, cfg: CloudCfg) -> CloudResult needs { Web } {
+/// POST /v2/scrape on Firecrawl cloud, within the caller's remaining time (`timeout_ms`).
+pub fn cloud_scrape(url: str, main_only: bool, timeout_ms: u64, cfg: CloudCfg) -> CloudResult needs { Web } {
     let base = cfg.base.clone()
     let origin = "fcb@blood-$VERSION"
     let body = "{\"url\":"
@@ -91,7 +105,7 @@ pub fn cloud_scrape(url: str, main_only: bool, cfg: CloudCfg) -> CloudResult nee
     let key = cfg.key.clone()
     let req = http.ClientRequest.post("$base/v2/scrape")
         .with_json_body(body)
-        .with_timeout(http.ClientTimeout { total_ms: 120_000 })
+        .with_timeout(http.ClientTimeout { total_ms: std.num.min(timeout_ms, 120_000) })
         .with_max_response_bytes(MAX_BODY)
     let signed = try {
         let r1 = req.with_header("x-origin", origin)?.with_header("User-Agent", "fcb/$VERSION")?

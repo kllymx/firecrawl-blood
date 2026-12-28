@@ -1,6 +1,6 @@
 # fcb guide
 
-[Overview and downloads](README.md) · [Commands](#use) · [Cloud fallback](#firecrawl-cloud-fallback) · [Safety](#safety) · [Limits](#limits) · [Source build](#build-from-source)
+[Overview and downloads](README.md) · [Commands](#use) · [Cloud fallback](#firecrawl-cloud-fallback) · [Safety](#safety) · [PDFs](#pdfs) · [Limits](#limits) · [Source build](#build-from-source)
 
 ## Use
 
@@ -12,21 +12,24 @@ export FIRECRAWL_CLOUD=off
 ./fcb scrape https://example.com --markdown      # just the markdown
 ./fcb scrape https://example.com https://example.org   # several pages: a JSON array of envelopes
 ./fcb scrape https://example.com --full-page     # keep nav, header, footer and asides
+./fcb scrape https://example.com/report.pdf --pdf --markdown  # PDFs need --pdf
 
 ./fcb crawl https://docs.firecrawl.dev/ --limit 100 --out docs   # one markdown file per page, an index on stdout
 ./fcb crawl https://example.com --max-depth 2 --entire-domain --concurrency 32
+./fcb crawl https://example.com --pdf --limit 10 # follow PDF links too
 ./fcb map https://docs.firecrawl.dev/ --search scrape --limit 50  # {"success":true,"links":[...]}
 
 ./fcb serve --port 3002                          # POST /v2/scrape (and /v1/scrape) on 127.0.0.1
+./fcb serve --port 3002 --pdf                    # also convert PDFs locally in the server
 ```
 
-Flags follow Local's: `--limit` (crawl 100, map 5000), `--max-depth`, `--entire-domain`, `--concurrency` (8, max 64), `--out`, `--ignore-robots`, `--timeout MS`, `--public-only`.
+Flags follow Local's: `--limit` (crawl 100, map 5000), `--max-depth`, `--entire-domain`, `--concurrency` (8, max 64), `--out`, `--ignore-robots`, `--timeout MS` (whole page budget, 30 s by default, also for crawl and serve), `--public-only`, `--pdf` (opt-in; see [PDFs](#pdfs)).
 
 `crawl` runs `--concurrency` workers. Each one fetches a page, converts it and queues its links, and pages come back in queue order. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses. Without `--out` it prints one JSON document with every page.
 
 `map` lists subdomains too. The [Public Suffix List](https://publicsuffix.org/) decides where a site ends, as in Local: `docs.example.co.uk` belongs to `example.co.uk`, but `someone.github.io` and `another.github.io` are separate sites.
 
-`serve` runs up to 32 scrapes at once and answers the Firecrawl SDKs. With the Python SDK:
+`serve` runs up to 32 scrapes at once and answers the Firecrawl SDKs. Each request has a `--timeout` budget (30 s by default). PDF conversions are capped at four at a time; a fifth PDF gets an immediate error instead of holding a worker. With the Python SDK:
 
 ```python
 from firecrawl import Firecrawl
@@ -36,7 +39,7 @@ print(fc.scrape("https://example.com/").markdown[:200])
 
 ## Firecrawl Cloud fallback
 
-By default, `scrape` and `serve` can retry a page through Firecrawl Cloud after a connection failure, a bot check, or a response that fcb can't parse locally, such as a PDF. Cloud results carry `"source": "firecrawl-cloud"`. `crawl` and `map` don't use that fallback.
+By default, `scrape` and `serve` can retry a page through Firecrawl Cloud after a connection failure, a bot check, or a response that fcb can't parse locally, such as an Office file or a PDF when `--pdf` is off (or `pdftotext` could not read it). Cloud results carry `"source": "firecrawl-cloud"`. `crawl` and `map` don't use that fallback.
 
 | Variable | Effect |
 |---|---|
@@ -57,11 +60,25 @@ fcb doesn't send these to the cloud: a private, loopback or link-local address, 
 - A sitemap on another site, such as a CDN, is read only over https and never from a private address, whoever names it: robots.txt, a redirect or a sitemap index. The pages it lists are crawled only if they are on the site you asked for.
 - **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA.
 
+## PDFs
+
+PDFs are opt-in: pass `--pdf` to `scrape`, `crawl` or `serve` (there is no `--no-pdf`; it is an unknown flag). Without `--pdf`, PDFs keep the 0.3.1 behaviour: they are not read locally and may be handed to Firecrawl Cloud.
+
+With `--pdf`, a PDF (by `application/pdf`/`application/x-pdf` or by `%PDF-` at the start when the Content-Type is empty or generic, such as `application/octet-stream`) becomes text through poppler's `pdftotext -layout`. An explicit non-PDF type such as `text/html` is never overridden by the magic bytes. The body is gunzipped before sniffing and conversion, and pages are separated by a blank line, `---` and a blank line. Titles come from the file name; only known extensions (`.pdf`, `.html`, `.htm`, `.txt`, `.md`, in any case) are removed, so `1810.04805` and `1810.04805v2` keep their names.
+
+`pdftotext` is found in the usual places or with `FCB_PDFTOTEXT=/path`; `FCB_PDF_TIMEOUT` (seconds) and `FCB_PDF_MAX_TEXT` (bytes) can only lower the 120 s and 64 MiB defaults. The process gets the PDF and returns text through pipes, with no temporary files: arguments are a vector (no shell), the environment is only `PATH`/`LANG`/`HOME`, its own process group, 120 s CPU, 2 GiB of address space where the system can limit it (not macOS), and it is killed when fcb dies, however it dies. At most four PDF conversions run at once.
+
+`--timeout MS` (30 s by default) is the whole budget for a page in `scrape`, `crawl` and `serve`: HTTP, decompression, PDF conversion and the cloud retry share the remaining time. In `serve`, a PDF that finds all four conversion slots busy fails at once (`too many PDFs are being read; try again`) instead of occupying a worker.
+
+Pages with no text at all still fail the PDF (`the PDF has no text in it: scanned pages, perhaps`). When some pages have text and others do not, the result succeeds and carries a warning such as `2 pages had no text; they may be scans and need OCR` in the JSON (`warning` field) and on stderr for the CLI (`scrape`, `crawl`). A warning does not set `blocked: true`; blocked pages (bot checks, 4xx/5xx refusals) keep their own `blocked: true` and warning.
+
+`crawl` follows PDF links only with `--pdf`; without it, `.pdf` links are skipped as before. Tests: `blood test` runs the pure PDF tests and skips the ones needing `pdftotext` when it is absent; `sh tests/pdf_limits.sh ./fcb` prints a skip message if `pdftotext` is missing; `python3 tests/serve_pdf.py ./fcb` uses stand-in scripts on loopback.
+
 ## Limits
 
 - **TLS 1.3 only.** TLS 1.2-only sites fail locally. Cloud fallback may help for `scrape` and `serve`.
 - **Strict HTTP/1.1 parser.** Some servers' replies are rejected as malformed (`bad reply at byte N`). No HTTP/2 client.
-- **No JavaScript rendering, PDFs or Office files locally.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
+- **No JavaScript rendering or Office files locally. PDFs are read only with `--pdf`** (see [PDFs](#pdfs)). A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
 - **Charsets come from what the page declares:** a byte-order mark, the `Content-Type` header, or a `<meta>` tag near the top, as in browsers. A page that declares nothing is read as UTF-8, with no guessing. `fcb file` reads UTF-8 only.
 - **The HTML-to-markdown converter is a streaming tag scanner, not a WHATWG tree builder.** That is a large part of why it is fast. It keeps a little more boilerplate than Local on some sites, decodes only the most common named entities, so a letter written as `&eacute;` comes through as written, and slows down on absurd nesting (20,000 nested lists took 0.9 s).
 - **Pre-alpha everything.** Blood changes weekly, has no package registry, and its TLS has had no audit.
@@ -79,7 +96,7 @@ sh install.sh --version 0.0.24          # about 240 MB in ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood pkg fetch     # the http package, pinned to v0.0.24 in package.lock
-blood test          # ok ... passed=43 failed=0
+blood test          # ok ... passed=52 failed=0 (PDF tests that need pdftotext skip if it is missing)
 blood build         # writes ./fcb (optimized; about 6 s on an M5 Max, 22 s on a 4-core VM)
 ```
 
@@ -110,7 +127,9 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 | `html.blood` | HTML to markdown, main-content rules, metadata |
 | `crawl.blood` | robots.txt, sitemaps, `map`, the crawl worker pool |
 | `serve.blood` | `/v2/scrape` server |
+| `pdf.blood` | PDF to text through `pdftotext` |
 | `tests/*_hostile.py` | sites, addresses and callers that misbehave, on loopback: `python3 tests/crawl_hostile.py ./fcb` |
+| `tests/mini.pdf`, `tests/pdf_limits.sh`, `tests/serve_pdf.py` | PDF sample, limits/hygiene with stand-in programs, and serve PDF concurrency on loopback |
 | `roots.blood` | Mozilla's CA certificates, generated by `tools/mkroots.py` |
 | `suffixes.blood` | the Public Suffix List and its lookup, generated by `tools/mksuffixes.py` |
 | `charset_tables.blood` | The WHATWG charset tables, generated by `tools/mkcharsets.py` |

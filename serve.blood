@@ -22,13 +22,14 @@ priv layer ApiRoutes: http.Exchange {
     }
 }
 
-/// Runs each scrape on a worker thread, so a slow site holds up nobody else.
-priv layer ScrapeApi(cloud: CloudCfg, allowed: Vec<str>): http.WorkerHandler needs { Web, http.HostLookup } {
+/// Runs each scrape on a worker thread, so a slow site holds up nobody else. A PDF conversion
+/// takes one of four slots without waiting, so a burst of PDFs cannot hold every worker.
+priv layer ScrapeApi(cloud: CloudCfg, allowed: Vec<str>, timeout_ms: u64): http.WorkerHandler needs { Web, http.HostLookup, Pdf, std.sys.Clock } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if !local_caller(req.header("Host") ?? "", req.header("Origin") ?? "", allowed) {
             return http.Outcome.Reply(json_reply(403, "{\"success\":false,\"error\":\"only programs on this machine may use this server: the Host or Origin header names another site. Start it with --allowed-host NAME to accept that name\"}"))
         }
-        http.Outcome.Reply(answer(std.text.from_utf8_lossy(req.body_bytes()), cloud))
+        http.Outcome.Reply(answer(std.text.from_utf8_lossy(req.body_bytes()), cloud, timeout_ms))
     }
 }
 
@@ -55,7 +56,7 @@ pub fn host_name(authority: str) -> str {
     if name.ends_with(".") { name[..(name.len() - 1)].clone() } else { name }
 }
 
-priv fn answer(text: str, cloud: CloudCfg) -> http.Response needs { Web, http.HostLookup } {
+priv fn answer(text: str, cloud: CloudCfg, timeout_ms: u64) -> http.Response needs { Web, http.HostLookup, Pdf, std.sys.Clock } {
     let v = std.json.Value.parse(text) catch {
         std.json.Bad { .. } => return json_reply(400, "{\"success\":false,\"error\":\"body must be JSON\"}"),
     }
@@ -63,7 +64,7 @@ priv fn answer(text: str, cloud: CloudCfg) -> http.Response needs { Web, http.Ho
     let url = url_v.as_str() ?? ""
     if url.len() == 0 { return json_reply(400, "{\"success\":false,\"error\":\"url is required\"}") }
     let main_v = v.get("onlyMainContent") catch { NotFound { .. } => std.json.Value.Null }
-    let s = scrape_url(url, main_v.as_bool() ?? true, 30_000, cloud)
+    let s = scrape_url(url, main_v.as_bool() ?? true, timeout_ms, cloud)
     json_reply(if s.ok { 200 } else { 502 }, envelope(s))
 }
 
@@ -74,8 +75,8 @@ priv fn json_reply(status: u16, body: str) -> http.Response {
 priv struct ServeError { message: str }
 
 /// Serves until killed. Loopback only, like Firecrawl Local's default.
-pub fn cmd_serve(port: u16, allowed: Vec<str>) -> u8 needs { Web, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    serve_api(port, cloud_cfg(), allowed) catch { ServeError { message } => { std.sys.Stdio.eprintln("serve: $message"); return 1 } }
+pub fn cmd_serve(port: u16, allowed: Vec<str>, timeout_ms: u64) -> u8 needs { Web, http.HostLookup, Pdf, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    serve_api(port, cloud_cfg(), allowed, timeout_ms) catch { ServeError { message } => { std.sys.Stdio.eprintln("serve: $message"); return 1 } }
     0
 }
 
@@ -92,7 +93,7 @@ priv fn listen(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.s
     }
 }
 
-priv fn serve_api(port: u16, cloud: CloudCfg, allowed: Vec<str>) needs { Web, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
+priv fn serve_api(port: u16, cloud: CloudCfg, allowed: Vec<str>, timeout_ms: u64) needs { Web, http.HostLookup, Pdf, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
     let workers = std.num.min(SERVE_WORKERS, http.WorkerPool.max_workers())
     let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: SERVE_QUEUE }, workers }) catch {
         http.WorkerLimitExceeded { .. } => fail ServeError { message: "could not start $workers workers" },
@@ -101,7 +102,7 @@ priv fn serve_api(port: u16, cloud: CloudCfg, allowed: Vec<str>) needs { Web, ht
     let (srv, handle) = listen(port)?
     defer handle.release()
     std.sys.Stdio.eprintln("fcb $VERSION serving the Firecrawl v2 scrape API on http://127.0.0.1:$port")
-    let fault = provide { http.SseHub.None, ScrapeApi(cloud, allowed) } {
+    let fault = provide { http.SseHub.None, ScrapeApi(cloud, allowed, timeout_ms) } {
         scope {
             let jobs = fork { pool.run() }
             defer pool.close()
