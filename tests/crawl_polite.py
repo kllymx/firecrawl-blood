@@ -420,6 +420,56 @@ check("tampered journal: depth 0 exemption only for in-scope, robots-allowed, va
       and not any(x in fetched_x for x in ("/news/x", "/news/y", "/private/p", "/other")),
       (r.returncode, fetched_x, r.stderr[:200]))
 
+# forged err/hop records at depth 0 hops 1 cannot borrow the start redirect's exemptions
+oute = tdir()
+arge = ["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--include-glob", "/guide/*", "--out", oute]
+run(arge + ["--limit", "1"])
+with open(os.path.join(oute, ".fcb-crawl.jsonl"), "a") as f:
+    f.write(json.dumps({"k": "err", "url": BASE + "/news/x", "depth": 0, "hops": 1, "msg": "x"}) + "\n")
+LOG.clear()
+r, _ = run(arge + ["--limit", "5", "--resume"])
+check("tampered err at depth 0 hops 1 cannot bypass --include-glob",
+      r.returncode == 0 and "/news/x" not in pages_only() and "/guide/a" in pages_only(),
+      (r.returncode, pages_only(), r.stderr[:200]))
+
+outd = tdir()
+argd = ["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--max-depth", "0", "--out", outd]
+run(argd + ["--limit", "1"])
+with open(os.path.join(outd, ".fcb-crawl.jsonl"), "a") as f:
+    f.write(json.dumps({"k": "err", "url": BASE + "/news/x", "depth": 0, "hops": 1, "msg": "x"}) + "\n")
+LOG.clear()
+r, _ = run(argd + ["--limit", "5", "--resume"])
+check("tampered err at depth 0 hops 1 cannot bypass --max-depth 0",
+      r.returncode == 0 and "/news/x" not in pages_only() and not any(p.startswith("/guide/") for p in pages_only()),
+      (r.returncode, pages_only(), r.stderr[:200]))
+
+outh = tdir()
+argh = ["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--include-glob", "/guide/*", "--out", outh]
+run(argh + ["--limit", "1"])
+with open(os.path.join(outh, ".fcb-crawl.jsonl"), "a") as f:
+    f.write(json.dumps({"k": "hop", "url": BASE + "/", "to": BASE + "/news/x", "key": BASE + "/news/x", "depth": 0, "hops": 1}) + "\n")
+LOG.clear()
+r, _ = run(argh + ["--limit", "5", "--resume"])
+check("a forged hop from the start at depth 0 hops 1 cannot bypass --include-glob",
+      r.returncode == 0 and "/news/x" not in pages_only() and "/guide/a" in pages_only(),
+      (r.returncode, pages_only(), r.stderr[:200]))
+
+# a resume interrupted after the start redirect hop, before its destination page was saved
+dri = tdir()
+argi = ["crawl", BASE + "/start-redirect", "--delay", "0", "--entire-domain", "--no-sitemap", "--include-glob", "/guide/*", "--out", dri]
+run(argi + ["--limit", "1"])
+jpi = os.path.join(dri, ".fcb-crawl.jsonl")
+kept = [l for l in open(jpi, encoding="utf-8").read().splitlines()
+        if l.strip() and json.loads(l).get("k") in ("hdr", "seed", "hop")]
+open(jpi, "w").write("\n".join(kept) + "\n")
+for f in md_files(dri): os.remove(os.path.join(dri, f))
+LOG.clear()
+r, _ = run(argi + ["--limit", "3", "--resume"])
+check("a resume interrupted before saving the start redirect destination still completes the crawl",
+      r.returncode == 0 and "/guide/a" in pages_only() and "/news/x" not in pages_only()
+      and any("welcome" in f for f in md_files(dri)) and any("guide_a" in f for f in md_files(dri)),
+      (r.returncode, pages_only(), md_files(dri), r.stderr[:200]))
+
 # failed page is not marked done, and resume retries it and follows its links
 outf = tdir()
 CFG["fail_flaky"] = True
