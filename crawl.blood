@@ -423,21 +423,21 @@ priv struct Visit {
 priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web, Browser } {
     let u = job.url.clone()
     let g = get_page(u, 30_000, o.js.clone(), false)
-    if g.error.len() > 0 { return Visit { error: "$u: ${g.error}" } }
+    if g.error.len() > 0 { return Visit { error: "$u: ${g.error}", warnings: g.warnings.clone() } }
     let r = g.response.clone()
     let status = r.status.to_u64()
     if status >= 300 && status < 400 {
-        let next = std.url.resolve(u, r.header("Location") ?? "") catch { std.Malformed { .. } => return Visit { error: "$u: bad redirect" } }
-        return Visit { redirect: next.href() }
+        let next = std.url.resolve(u, r.header("Location") ?? "") catch { std.Malformed { .. } => return Visit { error: "$u: bad redirect", warnings: g.warnings.clone() } }
+        return Visit { redirect: next.href(), warnings: g.warnings.clone() }
     }
-    if status >= 400 { return Visit { error: "$u: HTTP $status" } }
+    if status >= 400 { return Visit { error: "$u: HTTP $status", warnings: g.warnings.clone() } }
     let ctype = r.header("Content-Type") ?? ""
     let lc = std.text.lower(ctype)
-    if !(lc.len() == 0 || lc.contains("html") || lc.contains("text/")) { return Visit { error: "$u: $ctype skipped" } }
+    if !(lc.len() == 0 || lc.contains("html") || lc.contains("text/")) { return Visit { error: "$u: $ctype skipped", warnings: g.warnings.clone() } }
     // A script may have moved the page (history.pushState): links and metadata belong to
     // where it ended up, as in scrape_got.
     let final_url = if r.url.starts_with("http://") || r.url.starts_with("https://") { r.url.clone() } else { u.clone() }
-    let .Some(body) = body_text(mut r) else { return Visit { error: "$u: the compressed body is damaged or too large" } }
+    let .Some(body) = body_text(mut r) else { return Visit { error: "$u: the compressed body is damaged or too large", warnings: g.warnings.clone() } }
     let page = page_of(body, lc, final_url, o.main_only, job.depth < o.max_depth)
     let out = CrawlPage { url: final_url.clone(), title: page.title.clone() }
     if o.want_json {
@@ -491,7 +491,10 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
             }
         }
         let (keep, blocked) = sift(fresh, s)
-        if v.redirect.len() > 0 && job.hops >= HOPS_MAX { v = Visit { error: "${job.url}: more than $HOPS_MAX redirects" } }
+        if v.redirect.len() > 0 && job.hops >= HOPS_MAX {
+            let vw = v.warnings.clone()
+            v = Visit { error: "${job.url}: more than $HOPS_MAX redirects", warnings: vw }
+        }
         let hop_ok = v.redirect.len() > 0 && in_scope(v.redirect, s.host, s.path, s.prefix, s.o.entire_domain)
         m.with { mut f =>
             f.active -= 1

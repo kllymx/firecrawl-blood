@@ -128,3 +128,15 @@ test "a move Chromium turns down gives the old page its home back" {
         assert paused(mut l, "XHR", "http://localhost:3000/api")
     }
 }
+
+test "warnings met before a render fails are kept, and a page read while active says so" {
+    let l = load_from("")
+    l.warn_big = 1
+    l.warn_busy = true
+    let w = l.warnings()
+    assert w.len() == 2
+    assert w[0].contains("32 MB")
+    assert w[1].contains("still active")
+    let e = JsError { detail: "x" }
+    assert e.warnings.len() == 0
+}

@@ -47,6 +47,8 @@ pub struct JsError {
     pub detail: str
     /// The browser itself failed, as opposed to the site.
     pub browser: bool = false
+    /// Limits the page met before rendering failed.
+    pub warnings: Vec<str> = []
 }
 
 /// How a command wants its pages rendered; `on: false` is the plain fetch.
@@ -345,6 +347,8 @@ pub struct Load {
     warn_big: u64 = 0
     warn_bytes: u64 = 0
     warn_time: u64 = 0
+    /// The page was read while still active, with work in flight or cut by the settle window.
+    warn_busy: bool = false
     error: str = ""
     /// With `follow: false`: where the page wants to go.
     moved: str = ""
@@ -357,6 +361,13 @@ pub fn js_warnings(requests: u64, big: u64, bytes: u64, timed: u64) -> Vec<str> 
     if big > 0 { out.push("$big resource(s) larger than ${JS_MAX_PART / 1048576} MB were left out") }
     if bytes > 0 { out.push("the page reached its ${JS_MAX_BYTES / 1048576} MB byte limit; $bytes request(s) were left out") }
     if timed > 0 { out.push("$timed request(s) ran out of time and were left out") }
+    out
+}
+
+/// Everything the page hit, also when rendering fails afterwards.
+pub fn Load.warnings(l: Load) -> Vec<str> {
+    let out = js_warnings(l.warn_requests, l.warn_big, l.warn_bytes, l.warn_time)
+    if l.warn_busy { out.push("the page was still active when it was read; what was there may be incomplete") }
     out
 }
 
@@ -727,7 +738,11 @@ priv fn render_page(setup: BrowserSetup, url: str, timeout_ms: u64, wait_ms: u64
     std.sys.Fs.remove_tree(dir) ?? ()
     match result {
         .Ok(r) => r,
-        .Err(e) => if why.len() > 0 { fail js_fail(why) } else { fail e },
+        .Err(e) => {
+            let w = if e.warnings.len() > 0 { e.warnings.clone() } else { l.warnings() }
+            if why.len() > 0 { fail JsError { detail: "javascript: $why", browser: true, warnings: w } }
+            fail JsError { detail: e.detail, browser: e.browser, warnings: w }
+        },
     }
 }
 
@@ -767,7 +782,7 @@ priv fn drive(mut l: Load, mut c: std.sys.IoChild, url: str, wait_ms: u64, follo
             h.append("Location", l.moved) catch { _ => fail JsError { detail: "bad redirect" } }
             return Rendered {
                 response: http.ClientResponse { status: 302, headers: h, url: l.main_url.clone() },
-                warnings: js_warnings(l.warn_requests, l.warn_big, l.warn_bytes, l.warn_time),
+                warnings: l.warnings(),
             }
         }
         if l.main is .Some(m) {
@@ -777,7 +792,7 @@ priv fn drive(mut l: Load, mut c: std.sys.IoChild, url: str, wait_ms: u64, follo
             if (st >= 300 && st < 400) || is_download(m) || l.turned_down || !(t.len() == 0 || t.contains("html")) {
                 return Rendered {
                     response: m.clone(),
-                    warnings: js_warnings(l.warn_requests, l.warn_big, l.warn_bytes, l.warn_time),
+                    warnings: l.warnings(),
                 }
             }
         }
@@ -786,6 +801,7 @@ priv fn drive(mut l: Load, mut c: std.sys.IoChild, url: str, wait_ms: u64, follo
             if l.main is .None { fail JsError { detail: "timed out" } }
             // Whatever was still waiting when the page's time ran out is left out, and said.
             l.warn_time += l.inflight + l.waiting.len()
+            l.warn_busy = true
             break
         }
         if l.loaded_at > 0 && l.main is .Some(_) {
@@ -795,7 +811,10 @@ priv fn drive(mut l: Load, mut c: std.sys.IoChild, url: str, wait_ms: u64, follo
             let idle = l.inflight == 0 && l.waiting.len() == 0 && l.reserved == 0
             let quiet = idle && now >= l.quiet_at + JS_QUIET_NS
             if now >= ready && (quiet || now >= ready + JS_SETTLE_NS) {
-                if !quiet { l.warn_time += l.inflight + l.waiting.len() }
+                if !quiet {
+                    l.warn_time += l.inflight + l.waiting.len()
+                    l.warn_busy = true
+                }
                 break
             }
         }
@@ -821,7 +840,7 @@ priv fn drive(mut l: Load, mut c: std.sys.IoChild, url: str, wait_ms: u64, follo
     out.url = if at.starts_with("http://") || at.starts_with("https://") { at } else { l.main_url.clone() }
     Rendered {
         response: out,
-        warnings: js_warnings(l.warn_requests, l.warn_big, l.warn_bytes, l.warn_time),
+        warnings: l.warnings(),
     }
 }
 
@@ -839,10 +858,9 @@ pub layer Chromium(setup: BrowserSetup, places: u64): Browser
         let limit_ms = std.num.min(std.num.max(timeout_ms, 1), 600_000)
         let wait = std.num.min(js.wait_ms, JS_MAX_WAIT_MS)
         if !queue.try_acquire_one() { fail js_fail("too many pages are being rendered; try again") }
-        if !slots.acquire_timeout(1, std.time.Duration { ns: 60_000_000_000 }) {
-            queue.release(1)
-            fail js_fail("too many pages are being rendered; try again")
-        }
+        // Wait for a browser for as long as it takes: every render has its own deadline once it
+        // starts, and a page already admitted must not be turned away because another ran long.
+        slots.acquire(1)
         let jobs: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
         let back: std.sync.Channel<Answer> = std.sync.Channel.unbounded()
         let got: Result<Rendered, JsError> = scope {

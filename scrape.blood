@@ -73,7 +73,7 @@ pub struct Got {
 pub fn get_page(url: str, timeout_ms: u64, js: JsOpts, follow: bool) -> Got needs { Web, Browser } {
     let none = http.ClientResponse { status: 0 }
     if js.on {
-        let r = Browser.render(url, timeout_ms, js, follow) catch { JsError { detail, browser } => return Got { response: none, error: detail, no_browser: browser } }
+        let r = Browser.render(url, timeout_ms, js, follow) catch { JsError { detail, browser, warnings } => return Got { response: none, error: detail, no_browser: browser, warnings: warnings } }
         return Got { response: r.response, warnings: r.warnings }
     }
     let r = fetch_page(url, timeout_ms, follow) catch { e => return Got { response: none, error: std.text.show(e) } }

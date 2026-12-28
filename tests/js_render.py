@@ -261,6 +261,8 @@ def group_limits():
               "/huge.js": (200, {"Content-Type": "text/javascript"}, huge),
               "/slow": lambda h, b: time.sleep(20), "/many": "<body>" + SAY + "<script>Promise.allSettled([...Array(600).keys()].map(i=>fetch('/n?'+i))).then(r=>say('made '+r.filter(x=>x.status=='fulfilled').length))</script>",
               **{f"/n?{i}": "ok" for i in range(600)}, "/poll": "<body>" + SAY + "<script>say('here');(async()=>{for(;;){await fetch('/n?1').catch(()=>0);await new Promise(r=>setTimeout(r,100))}})()</script>",
+              "/neverquiet": "<body>" + SAY + "<script>say('start');setInterval(()=>fetch('/ping').then(r=>r.text()),1200)</script>", "/ping": (200, {"Content-Type": "text/plain"}, "ok"),
+              "/warnfail": "<body>" + SAY + "<p>warnfail</p><script src=/huge.js onerror=\"for(;;){}\"></script>",
               "/heavy": "<body>" + SAY + "<script>say('here');for(let i=0;i<100;i++)fetch('/8mb?'+i).catch(()=>0)</script>", **{f"/8mb?{i}": (200, {"Content-Type": "text/plain"}, b"x" * (8 << 20)) for i in range(100)},
               "/zip": "<body>" + SAY + "<script>say('here');for(let i=0;i<60;i++)fetch('/bomb?'+i).then(r=>r.text()).then(()=>say('swallowed'),()=>0)</script>", **{f"/bomb?{i}": (200, {"Content-Encoding": "gzip"}, BOMB) for i in range(60)},
               "/hang": "<body>" + SAY + "<script>say('here');fetch('/slow')</script>", "/": "<body>ok"})
@@ -276,6 +278,14 @@ def group_limits():
         check("the request limit is reported as a warning", "400 requests" in r.stderr and "not made" in r.stderr, r.stderr)
     def poll():
         r = run("scrape", s.url + "/poll", "--js", "--markdown", env=E); check("a page that never goes quiet is still read", "here" in r.stdout and r.secs < 12, (r.stdout, r.secs))
+    def neverquiet():
+        r = run("scrape", s.url + "/neverquiet", "--js", "--markdown", env=E)
+        check("a page still active when the settle window ends is reported", r.returncode == 0 and "start" in r.stdout and r.secs < 14 and "still active" in r.stderr, (r.returncode, r.stdout, r.stderr, r.secs))
+    def warnfail():
+        r = run("scrape", s.url + "/warnfail", "--js", "--timeout", "4000", env=E, timeout=60)
+        try: jw = json.loads(r.stdout)
+        except Exception: jw = {}
+        check("warnings survive a render that fails afterwards", r.returncode == 1 and "32 MB" in r.stderr and any("32 MB" in w for w in jw.get("warnings", [])), (r.returncode, r.stdout[-500:], r.stderr[-500:], r.secs))
     def hang():
         r = run("scrape", s.url + "/hang", "--js", "--markdown", env=E); check("a request that hangs does not hold the page", "here" in r.stdout and r.secs < 12, (r.stdout, r.stderr, r.secs))
     def hang_warn():
@@ -322,7 +332,7 @@ def group_limits():
         end = time.time() + 8
         while time.time() < end and (alive(kids) or leftovers(dd)): time.sleep(0.1)
         check(f"after {sig.name} no process and no profile remain", len(kids) > 3 and not alive(kids) and not leftovers(dd), (kids, alive(kids), leftovers(dd)))
-    jobs = [heavy, bomb, group_term, spin, slow, many, poll, hang, hang_warn, bigscripts, toobig, long_tmp, lambda: killed(signal.SIGKILL), lambda: killed(signal.SIGTERM), lambda: killed(signal.SIGINT)]
+    jobs = [heavy, bomb, group_term, spin, slow, many, poll, neverquiet, warnfail, hang, hang_warn, bigscripts, toobig, long_tmp, lambda: killed(signal.SIGKILL), lambda: killed(signal.SIGTERM), lambda: killed(signal.SIGINT)]
     if sys.platform == "linux": jobs.append(mem)
     with concurrent.futures.ThreadPoolExecutor(3) as ex: [f.result() for f in [ex.submit(j) for j in jobs]]
     fake = os.path.join(d, "fake"); open(fake, "w").write("#!/bin/sh\necho 'FATAL: No usable sandbox! try --no-sandbox' >&2\nexit 1\n"); os.chmod(fake, 0o755)
@@ -382,6 +392,9 @@ def group_crawl_serve():
               "/moves2": "<body><p>moves later</p><script>setTimeout(()=>location='/moves2/target2',150)</script>", "/moves2/target2": link("target two"),
               "/spa": "<body><script>history.pushState({},'','/spa/dir/');document.body.innerHTML='<p>spa page</p><a href=next>n</a>'</script>", "/spa/dir/next": "<body><p>spa next</p>",
               "/cookie": "<body><p>once more</p><script>if(!document.cookie){document.cookie='c=1';location.reload()}</script>", "/away": f"<script>location='http://127.0.0.1:{c.port}/x'</script>",
+              "/warnmove": "<body>" + SAY + "<script>fetch('/bigwarn').catch(()=>{}).then(()=>{say('moving');location='/warnmove/target'})</script>",
+              "/warnmove/target": "<body><p>warn target</p>", "/bigwarn": (200, {"Content-Type": "application/octet-stream"}, b"x" * (33 << 20)),
+              "/warnerr": (404, {}, "<body>" + SAY + "<p>warn err</p><script>fetch('/bigwarn').catch(()=>{})</script>"),
               "/cap": "<body>" + SAY + "<script>Promise.allSettled([...Array(405).keys()].map(i=>fetch('/cn?'+i))).then(r=>say('done'))</script>", **{f"/cn?{i}": "ok" for i in range(405)}})
     r = run("crawl", s.url + "/", "--js", env={"TMPDIR": d}); j = json.loads(r.stdout); md = [p["markdown"] for p in j["data"]]
     check("crawl --js follows links made by scripts", sorted(m.split("\n")[0] for m in md) == ["home", "once more", "page a", "page b", "target page", "target two"], md)
@@ -392,7 +405,11 @@ def group_crawl_serve():
     r = run("crawl", s.url + "/spa", "--js", env={"TMPDIR": d}); j3 = json.loads(r.stdout)
     check("crawl --js uses the URL a page pushed for links and metadata", j3["total"] == 2 and any("spa next" in p["markdown"] for p in j3["data"]) and any(p["metadata"]["url"] == s.url + "/spa/dir/" for p in j3["data"]), (r.stdout, r.stderr))
     r = run("crawl", s.url + "/cap", "--js", env={"TMPDIR": d}); j4 = json.loads(r.stdout)
-    check("crawl --js reports warnings on stderr", j4["total"] == 1 and "400 requests" in r.stderr, (r.stdout[:300], r.stderr))
+    check("crawl --js reports warnings on stderr and in JSON", j4["total"] == 1 and "400 requests" in r.stderr and any("400 requests" in w for w in j4.get("warnings", [])), (r.stdout[:500], r.stderr))
+    r = run("crawl", s.url + "/warnmove", "--js", env={"TMPDIR": d}, timeout=90); j5 = json.loads(r.stdout)
+    check("crawl --js keeps warnings across a redirect in JSON and stderr", j5["total"] == 1 and any("warn target" in p["markdown"] for p in j5["data"]) and any("32 MB" in w for w in j5.get("warnings", [])) and "32 MB" in r.stderr, (r.stdout[:600], r.stderr))
+    r = run("crawl", s.url + "/warnerr", "--js", env={"TMPDIR": d}, timeout=90); j6 = json.loads(r.stdout)
+    check("crawl --js keeps warnings from a page that fails", j6["total"] == 0 and any("32 MB" in w for w in j6.get("warnings", [])) and any("HTTP 404" in e for e in j6.get("errors", [])) and "32 MB" in r.stderr, (r.stdout[:600], r.stderr))
     # An address the user did not give may not be private, whoever leads there.
     for path in ("/away", "/hopaway"): r = run("crawl", s.url + path, "--js", "--ignore-robots", "--entire-domain", env={"TMPDIR": d}); check(f"crawl --js: {path} cannot lead to another private address", c.hits == [] and "not allowed" in r.stdout, (c.hits, r.stdout, r.stderr))
     def serve(*a):
@@ -431,11 +448,49 @@ def group_crawl_serve():
     finally: p.terminate(); p.wait(5)
     check("nothing reached the canary from crawl or serve", c.hits == [], c.hits)
 
+def group_slow_renders():
+    """Admitted renders wait for a browser slot instead of failing after a fixed 60 s."""
+    d = scratch()
+    pages = {"/robots.txt": "User-agent: *\n", "/": "<body><p>root</p>" + "".join(f"<a href='/p{i}'>p</a>" for i in range(22)),
+             "/hold": "<body>" + SAY + "<script>say('holding');setInterval(()=>fetch('/ping'),1000)</script>",
+             "/ping": (200, {"Content-Type": "text/plain"}, "ok")}
+    for i in range(22): pages[f"/p{i}"] = f"<body><p>page {i}</p>"
+    s = Site(pages)
+    def crawl_slow():
+        r = run("crawl", s.url + "/", "--js", "--wait-for", "6000", "--limit", "23", "--concurrency", "22", env={"TMPDIR": d}, timeout=180)
+        try: j = json.loads(r.stdout)
+        except Exception: j = {}
+        check("crawl --js waits for browser slots instead of timing out at 60 s", r.returncode == 0 and j.get("total") == 23 and not j.get("errors"), (r.returncode, round(r.secs, 1), j.get("total"), j.get("errors"), r.stderr[:300]))
+    def serve_slow():
+        n = socket.create_server(("127.0.0.1", 0)); port = n.getsockname()[1]; n.close()
+        p = subprocess.Popen([FCB, "serve", "--port", str(port), "--js", "--allow-private"], env=dict(ENV, TMPDIR=d), stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                try: socket.create_connection(("127.0.0.1", port), 1).close(); break
+                except OSError: time.sleep(0.1)
+            def ask(body, to=120):
+                q = urllib.request.Request(f"http://127.0.0.1:{port}/v2/scrape", json.dumps(body).encode(), {"Content-Type": "application/json"})
+                try: return json.load(urllib.request.urlopen(q, timeout=to))
+                except Exception as e: return {"success": False, "error": repr(e)}
+            t = time.time()
+            with concurrent.futures.ThreadPoolExecutor(3) as ex:
+                slow = [ex.submit(ask, {"url": s.url + "/hold", "waitFor": 56000}) for _ in range(2)]
+                time.sleep(1)
+                quick = ex.submit(ask, {"url": s.url + "/p0", "js": True})
+                rs = [f.result() for f in [*slow, quick]]
+            dt = time.time() - t
+            check("serve --js waits for browser slots beyond 60 s", all(r.get("success") for r in rs) and all("holding" in r.get("data", {}).get("markdown", "") for r in rs[:2]) and "page 0" in rs[2].get("data", {}).get("markdown", "") and dt > 60, (round(dt, 1), [(r.get("success"), r.get("error", "")[:80]) for r in rs]))
+        finally:
+            p.terminate(); p.wait(5)
+    with concurrent.futures.ThreadPoolExecutor(2) as ex:
+        fs = [ex.submit(crawl_slow), ex.submit(serve_slow)]
+        for f in fs: f.result()
+
 if __name__ == "__main__":
     def guard(g):
         try: g()
         except Exception as e: check(f"{g.__name__} finished", False, repr(e))
-    t = [threading.Thread(target=guard, args=(g,)) for g in (group_basic, group_network, group_limits, group_crawl_serve)]
+    t = [threading.Thread(target=guard, args=(g,)) for g in (group_basic, group_network, group_limits, group_crawl_serve, group_slow_renders)]
     for x in t: x.start()
     for x in t: x.join()
     print(f"{sum(results)}/{len(results)} passed")

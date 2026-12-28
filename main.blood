@@ -240,6 +240,11 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, Browser, std.sys.
         if k > 0 { say(",") }
         say(std.json.encode(res.robots_blocked[k]))
     }
+    say("],\"warnings\":[")
+    for k in 0..res.warnings.len() {
+        if k > 0 { say(",") }
+        say(std.json.encode(res.warnings[k]))
+    }
     say("],\"data\":[")
     for k in 0..res.pages.len() {
         if k > 0 { say(",") }
