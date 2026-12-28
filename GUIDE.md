@@ -23,7 +23,7 @@ export FIRECRAWL_CLOUD=off
 ./fcb serve --port 3002 --pdf                    # also convert PDFs locally in the server
 ```
 
-Flags follow Local's: `--limit` (crawl 100, map 5000), `--max-depth`, `--entire-domain`, `--concurrency` (8, max 64), `--out`, `--ignore-robots`, `--timeout MS` (whole page budget, 30 s by default, also for crawl and serve), `--public-only`, `--pdf` (opt-in; see [PDFs](#pdfs)).
+Flags follow Local's: `--limit` (crawl 100, map 5000), `--max-depth`, `--entire-domain`, `--concurrency` (8, max 64), `--out`, `--ignore-robots`, `--timeout MS` (whole page budget, 30 s by default and must be greater than 0, also for crawl and serve), `--public-only`, `--pdf` (opt-in; see [PDFs](#pdfs)).
 
 `crawl` runs `--concurrency` workers. Each one fetches a page, converts it and queues its links, and pages come back in queue order. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses. Without `--out` it prints one JSON document with every page.
 
@@ -68,7 +68,7 @@ With `--pdf`, a PDF (by `application/pdf`/`application/x-pdf` or by `%PDF-` at t
 
 `pdftotext` is found in the usual places or with `FCB_PDFTOTEXT=/path`; `FCB_PDF_TIMEOUT` (seconds) and `FCB_PDF_MAX_TEXT` (bytes) can only lower the 120 s and 64 MiB defaults. The process gets the PDF and returns text through pipes, with no temporary files: arguments are a vector (no shell), the environment is only `PATH`/`LANG`/`HOME`, its own process group, 120 s CPU, 2 GiB of address space where the system can limit it (not macOS), and it is killed when fcb dies, however it dies. At most four PDF conversions run at once.
 
-`--timeout MS` (30 s by default) is the whole budget for a page in `scrape`, `crawl` and `serve`: HTTP, decompression, PDF conversion and the cloud retry share the remaining time. In `serve`, a PDF that finds all four conversion slots busy fails at once (`too many PDFs are being read; try again`) instead of occupying a worker.
+`--timeout MS` (30 s by default; `0` is refused) is the whole budget for a page in `scrape`, `crawl` and `serve`: HTTP, decompression, PDF conversion and the cloud retry share the remaining time. At most four PDF conversions run at once. In `crawl`, a worker waits for a free slot within the page's remaining budget, so eight workers with more than four PDFs still read every PDF. In `serve`, a PDF that finds all four conversion slots busy fails at once (`too many PDFs are being read; try again`) instead of occupying a worker. A capacity rejection or a local time-out in the PDF step is a local error: it does not set `blocked: true` and does not try Firecrawl Cloud. A PDF that `pdftotext` cannot read or that has no text (a scan) still gets the cloud retry, as before.
 
 Pages with no text at all still fail the PDF (`the PDF has no text in it: scanned pages, perhaps`). When some pages have text and others do not, the result succeeds and carries a warning such as `2 pages had no text; they may be scans and need OCR` in the JSON (`warning` field) and on stderr for the CLI (`scrape`, `crawl`). A warning does not set `blocked: true`; blocked pages (bot checks, 4xx/5xx refusals) keep their own `blocked: true` and warning.
 

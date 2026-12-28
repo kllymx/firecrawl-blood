@@ -13,7 +13,7 @@ usage:
 
 PDFs are opt-in: with --pdf, scrape, crawl and serve turn PDFs into text with
 pdftotext -layout (poppler-utils; FCB_PDFTOTEXT=/path chooses it). Without --pdf they
-are left to the cloud fallback as in 0.3.1. --timeout (30 s by default) is the whole
+are left to the cloud fallback as in 0.3.1. --timeout (30 s by default, greater than 0) is the whole
 budget for a page: HTTP, decompression, PDF conversion and the cloud retry.
 Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs when --pdf is off
 or pdftotext cannot read them) are retried through Firecrawl cloud, as Firecrawl Local
@@ -83,7 +83,11 @@ priv fn parse_args(argv: Vec<str>) -> Args {
         else if x == "--ignore-robots" { a.ignore_robots = true }
         else if x == "--pdf" { a.pdf = true }
         else if x == "--json" { }
-        else if (x == "--timeout") && has_next { a.timeout_ms = num_flag(mut a, x, next, MS_MAX); i += 1 }
+        else if (x == "--timeout") && has_next {
+            a.timeout_ms = num_flag(mut a, x, next, MS_MAX)
+            if a.timeout_ms == 0 && a.bad.len() == 0 { a.bad = "--timeout $next: the time limit must be greater than 0" }
+            i += 1
+        }
         else if (x == "--limit" || x == "-l") && has_next { a.limit = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
         else if x == "--max-depth" && has_next { a.max_depth = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
         else if (x == "--concurrency" || x == "-c") && has_next { a.concurrency = num_flag(mut a, x, next, 64); i += 1 }

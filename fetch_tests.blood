@@ -115,3 +115,22 @@ test "a stray lead byte does not swallow the tag after it" {
         }
     }
 }
+/// A `Web` that fails with `Cancelled` if anything ever tries to send a request.
+priv layer NoSend: Web {
+    fn send(req: http.ClientRequest, _follow: bool) -> http.ClientResponse fails { http.ClientError } {
+        fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Cancelled }
+    }
+}
+
+test "--timeout 0 is refused, and never reaches the network" {
+    let bad = parse_args(["scrape", "https://e.com/", "--timeout", "0"])
+    assert bad.bad.contains("--timeout 0") && bad.bad.contains("greater than 0")
+    assert parse_args(["scrape", "https://e.com/", "--timeout", "1"]).bad.len() == 0
+    provide { NoSend, std.sys.Clock.Live } {
+        let timed_out = try { fetch_page("https://e.com/", 0, true)?; false } catch {
+            http.ClientError.Request { kind: .Timeout { .. }, .. } => true,
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => false,
+        }
+        assert timed_out
+    }
+}

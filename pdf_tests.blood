@@ -157,3 +157,46 @@ test "crawl turns linked PDFs into pages only with pdf on" {
         }
     }
 }
+/// A `Pdf` that fails every conversion with a chosen kind, for testing scrape's classification.
+priv layer FixedPdf(detail: str, kind: PdfErrorKind): Pdf {
+    fn enabled() -> bool { true }
+    fn to_text(_pdf: [u8], _budget_ms: u64) -> PdfText fails { PdfError } {
+        fail PdfError { detail: detail.clone(), kind: kind }
+    }
+    fn to_text_wait(_pdf: [u8], _budget_ms: u64) -> PdfText fails { PdfError } {
+        fail PdfError { detail: detail.clone(), kind: kind }
+    }
+}
+
+priv fn pdf_cloud_site() -> http.ClientStubConfig {
+    http.ClientStubConfig {
+        routes: [
+            http.StubRoute { matcher: .Exact { path: "/plan.pdf" }, reply: .Ok { status: 200, headers: headers_of("application/pdf", false), body: mini() } },
+            http.StubRoute { matcher: .Exact { path: "/v2/scrape" }, reply: .Ok { status: 200, body: std.bytes.of_str("{\"data\":{\"markdown\":\"from the cloud\"}}") } },
+            http.StubRoute { matcher: .Exact { path: "/robots.txt" }, reply: .Ok { status: 200, body: std.bytes.of_str("") } },
+        ],
+        default_reply: .Some(.Ok { status: 404 }),
+    }
+}
+
+test "PDF capacity and time-limit failures are local: no blocked flag and no cloud retry" {
+    provide { Names, http.Client.Stub(pdf_cloud_site()), Direct, std.sys.Clock.Live } {
+        provide { FixedPdf("too many PDFs are being read; try again", .Busy) } {
+            let s = scrape_url("https://e.com/plan.pdf", true, 5000, CloudCfg {})
+            assert !s.ok && !s.blocked
+            assert s.error.contains("too many PDFs")
+            assert !s.error.contains("cloud") && s.markdown.len() == 0 && s.source.len() == 0
+        }
+        provide { FixedPdf("pdftotext took more than 2s and was stopped", .Timeout) } {
+            let s = scrape_url("https://e.com/plan.pdf", true, 5000, CloudCfg {})
+            assert !s.ok && !s.blocked
+            assert s.error.contains("took more than")
+            assert !s.error.contains("cloud") && s.markdown.len() == 0 && s.source.len() == 0
+        }
+        // A PDF that cannot be parsed or has no text still gets the cloud retry, as before.
+        provide { FixedPdf("the PDF has no text in it: scanned pages, perhaps", .Unreadable) } {
+            let s = scrape_url("https://e.com/plan.pdf", true, 5000, CloudCfg {})
+            assert s.ok && s.source == "firecrawl-cloud" && s.markdown == "from the cloud"
+        }
+    }
+}

@@ -73,6 +73,12 @@ def numbers():
     r = [crawl(s, "--limit", big), run("map", s.url + "/", "--limit", big), run("scrape", s.url + "/", s.url + "/nothing", "--timeout", big)]
     check("huge numbers do not trap", all(x.returncode in (0, 1) for x in r), [(x.returncode, x.stderr[:80]) for x in r])
     r = [run("scrape", s.url + "/", "--timeout", "soon"), run("serve", "--port", "99127", timeout=3)]; check("numbers that make no sense are refused", all(x.returncode == 2 for x in r), [(x.returncode, x.stderr[:80]) for x in r])
+def zero_timeout():
+    s = Site({"/": "<p>slow</p>"}, delay=2)
+    t0 = time.time(); r = run("scrape", s.url + "/", "--timeout", "0", timeout=5); dt = time.time() - t0
+    c = crawl(s, "--timeout", "0", timeout=5)
+    sv = run("serve", "--timeout", "0", timeout=5)
+    check("--timeout 0 is refused before any request (and at once)", r.returncode == 2 and c.returncode == 2 and sv.returncode == 2 and "greater than 0" in r.stderr and dt < 1.0 and s.log == [], (r.returncode, c.returncode, sv.returncode, round(dt, 2), s.log, r.stderr[:150]))
 def gz():
     page = gzip.compress(b"<main><p>hello</p></main>" * 50); H = {"Content-Encoding": "gzip"}
     s = Site({"/cut": (200, H, page[:-20]), "/bomb": (200, H, gzip.compress(b"a" * 100_000_000)), "/ok": (200, H, page), "/": links("/cut")})
@@ -110,7 +116,7 @@ def fuzz():
     check("150 damaged sites: no crash, no hang", not bad, bad[:2])
 
 if __name__ == "__main__":
-    jobs = [lambda a=a: robots(*a) for a in ROBOTS] + [start_page, big_robots, chain, bare, flags, sitemap, neighbours, numbers, gz, accept, charsets, fuzz]
+    jobs = [lambda a=a: robots(*a) for a in ROBOTS] + [start_page, big_robots, chain, bare, flags, sitemap, neighbours, numbers, zero_timeout, gz, accept, charsets, fuzz]
     with concurrent.futures.ThreadPoolExecutor(8) as ex:
         for f in [ex.submit(j) for j in jobs]:
             try: f.result()

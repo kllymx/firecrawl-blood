@@ -18,6 +18,7 @@ printf '#!/bin/sh\nexit 3\n' > "$T/fail.sh"
 printf '#!/bin/sh\nprintf "\\f\\f"\n' > "$T/blank.sh"
 printf '#!/bin/sh\nprintf "First page\\f\\fThird page\\f"\n' > "$T/warnpage.sh"
 printf '#!/bin/sh\nprintf "First page\\fSecond page\\f"\n' > "$T/text.sh"
+printf '#!/bin/sh\nsleep 1\nprintf "First page\\f"\n' > "$T/one.sh"
 printf '#!/bin/sh\nenv\necho "ARGS: $*"\necho "CPU: $(ulimit -t) MEMORY: $(ulimit -v)"\n' > "$T/env.sh"
 printf '#!/bin/sh\necho $$ > %s/pid\nexec sleep 40\n' "$T" > "$T/slow.sh"
 cat > "$T/srv.py" <<'PY'
@@ -26,12 +27,14 @@ os.chdir(sys.argv[1]); pdf = open("mini.pdf", "rb").read()
 P = {"/mini.pdf": ("application/pdf", pdf, 0), "/gz.pdf": ("application/pdf", gzip.compress(pdf), 1), "/gz.bin": ("application/octet-stream", gzip.compress(pdf), 1),
      "/rawbin": ("application/octet-stream", pdf, 0), "/bom": ("application/octet-stream", b"\xef\xbb\xbf\n" + pdf, 0),
      "/": ("text/html", b"<main><p>Home</p><a href=\"/mini.pdf\">pdf</a></main>", 0),
+     "/eight/": ("text/html", ("<main><p>Eight</p>" + "".join(f'<a href="/eight/p{i}.pdf">p{i}</a>' for i in range(8)) + "</main>").encode(), 0),
      "/robots.txt": ("text/plain", b"User-agent: *\n", 0),
      "/about.html": ("text/html", b"<main><p>Files begin with %PDF-1.7 bytes</p></main>", 0)}
 NAMES = {"/1810.04805": ("application/pdf", pdf, 0), "/1810.04805v2": ("application/pdf", pdf, 0), "/PLAN.PDF": ("application/pdf", pdf, 0)}
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(s):
         if s.path in P: t, b, z = P[s.path]
+        elif s.path.startswith("/eight/p") and s.path.endswith(".pdf"): t, b, z = "application/pdf", pdf, 0
         elif s.path in NAMES: t, b, z = NAMES[s.path]
         elif s.path.replace("refused", "mini") in P: t, b, z = P[s.path.replace("refused", "mini")]
         else:
@@ -111,6 +114,9 @@ out=$(FIRECRAWL_CLOUD=off "$FCB" crawl "$B/" --pdf --limit 5 2>/dev/null)
 printf '%s\n' "$out" | python3 -c 'import json,sys; j=json.load(sys.stdin); assert j["total"] >= 1' 2>/dev/null && check "crawl --pdf reads linked PDFs" ok || check "crawl --pdf reads linked PDFs" bad "$out"
 out=$(FIRECRAWL_CLOUD=off "$FCB" crawl "$B/" --limit 5 2>/dev/null)
 printf '%s\n' "$out" | python3 -c 'import json,sys; j=json.load(sys.stdin); assert not any(p["metadata"]["url"].endswith(".pdf") for p in j["data"])' 2>/dev/null && check "crawl leaves PDF links alone without --pdf" ok || check "crawl leaves PDF links alone without --pdf" bad "$out"
+
+out=$(FIRECRAWL_CLOUD=off FCB_PDFTOTEXT="$T/one.sh" "$FCB" crawl "$B/eight/" --pdf --limit 20 --concurrency 8 --timeout 15000 2>"$T/eight.err")
+printf '%s\n' "$out" | python3 -c 'import json,sys; j=json.load(sys.stdin); pdfs=[p for p in j["data"] if p["metadata"]["url"].endswith(".pdf")]; assert j["total"]==9; assert j["errors"]==[]; assert len(pdfs)==8; assert all("First page" in p["markdown"] for p in pdfs)' 2>/dev/null && check "crawl with 8 concurrent PDFs waits for slots and loses none" ok || check "crawl with 8 concurrent PDFs waits for slots and loses none" bad "$out / $(cat "$T/eight.err")"
 
 rm -f "$T/timeout_pid"; t0=$(ms)
 out=$(FIRECRAWL_CLOUD=off FCB_PDFTOTEXT="$T/slowpid.sh" FCB_PDF_TIMEOUT=3 "$FCB" crawl "$B/" --pdf --timeout 400 2>&1); rc=$?

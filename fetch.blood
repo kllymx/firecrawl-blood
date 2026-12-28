@@ -47,6 +47,9 @@ pub fn ms_left(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
 /// for HTML alone, unless it said to slow down; if that is refused too, the first reply stands.
 /// Both requests share the one `timeout_ms` budget.
 pub fn fetch_page(url: str, timeout_ms: u64, follow: bool) -> http.ClientResponse needs { Web, std.sys.Clock } fails { http.ClientError } {
+    if timeout_ms == 0 {
+        fail http.ClientError.Request { method: .Get, url: wire_url(url), kind: .Timeout { phase: .Total } }
+    }
     let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
     let r = Web.send(request_for(url, timeout_ms, ACCEPT_PAGE), follow)?
     if r.status < 400 || r.status >= 500 || r.status == 429 { return r }

@@ -20,7 +20,14 @@ priv const PDF_AT_ONCE: u64 = 4
 /// limit it (macOS cannot).
 priv const PDF_LAUNCH: str = "ulimit -c 0; ulimit -t 120; ulimit -v 2097152 2>/dev/null; n=$$1; shift; exec 3<&0; { head -c \"$$n\" <&3; { cat <&3; kill -9 -$$$$; } >/dev/null & } | \"$$@\" 3<&-"
 
-pub struct PdfError { pub detail: str }
+/// Why a PDF could not be converted: a local capacity or time limit is not a refusal by the site,
+/// so it must not be marked blocked or sent to Firecrawl cloud; an unreadable or scanned PDF may.
+@derive(Copy) pub enum PdfErrorKind { Unreadable, Busy, Timeout }
+
+pub struct PdfError {
+    pub detail: str
+    pub kind: PdfErrorKind = PdfErrorKind.Unreadable
+}
 
 pub struct PdfText {
     pub text: str
@@ -85,7 +92,7 @@ priv fn duration_label(ms: u64) -> str {
 /// `timeout_ms` is the whole conversion budget; on timeout the child group is killed.
 pub fn pdf_to_text(exe: str, timeout_ms: u64, max_text: u64, pdf: [u8]) -> PdfText needs { std.sys.Process, std.sys.Clock } fails { PdfError } {
     if pdf.len == 0 { fail PdfError { detail: "the PDF is empty" } }
-    if timeout_ms == 0 { fail PdfError { detail: "the time limit ran out before the PDF could be read" } }
+    if timeout_ms == 0 { fail PdfError { detail: "the time limit ran out before the PDF could be read", kind: .Timeout } }
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", PDF_LAUNCH.clone(), "fcb-pdf", std.text.show(pdf.len), exe.clone(), "-layout", "-enc", "UTF-8", "-q", "-", "-"]
     cmd.cwd = "/"
@@ -130,7 +137,7 @@ priv fn pump_pdf(mut c: std.sys.IoChild, mut out: std.bytes.Bytes, timeout_ms: u
         let sent: u64 = 0
         loop {
             while sent < pdf.len {
-                if std.sys.Clock.now() >= deadline { fail PdfError { detail: "pdftotext took more than ${duration_label(timeout_ms)} and was stopped" } }
+                if std.sys.Clock.now() >= deadline { fail PdfError { detail: "pdftotext took more than ${duration_label(timeout_ms)} and was stopped", kind: .Timeout } }
                 let n = c.write_some(pdf[sent..pdf.len]) catch {
                     e => {
                         // It stopped reading: what it has to say comes from its output and exit code.
@@ -141,7 +148,7 @@ priv fn pump_pdf(mut c: std.sys.IoChild, mut out: std.bytes.Bytes, timeout_ms: u
                 sent += n
             }
             let now = std.sys.Clock.now()
-            if now >= deadline { fail PdfError { detail: "pdftotext took more than ${duration_label(timeout_ms)} and was stopped" } }
+            if now >= deadline { fail PdfError { detail: "pdftotext took more than ${duration_label(timeout_ms)} and was stopped", kind: .Timeout } }
             let wait = if sent < pdf.len { 1_000_000 } else { std.num.min(deadline - now, 1_000_000_000) }
             let got = c.read_stdout_within(mut out, wait) catch {
                 e => {
@@ -159,7 +166,7 @@ priv fn pump_pdf(mut c: std.sys.IoChild, mut out: std.bytes.Bytes, timeout_ms: u
                 if code > 128 { fail PdfError { detail: "pdftotext was stopped (exit $code): it crashed, or used too much CPU time" } }
                 if code != 0 { fail PdfError { detail: "pdftotext failed (exit $code): not a readable PDF, or encrypted" } }
             },
-            _ => fail PdfError { detail: "pdftotext was killed" },
+            _ => fail PdfError { detail: "pdftotext was killed", kind: .Timeout },
         }
         let raw = std.text.from_utf8_lossy(out.view_of())
         pdf_pages(raw)
@@ -188,7 +195,10 @@ pub fn pdf_title(url: str) -> str {
 /// PDF conversion as a service, so the commands that scrape only say they need `Pdf`.
 pub shareable service Pdf default PdfNone {
     fn enabled() -> bool;
+    /// Try to convert now; a taken slot is an immediate `Busy` failure (serve's policy).
     fn to_text(pdf: [u8], budget_ms: u64) -> PdfText fails { PdfError };
+    /// Wait for a free slot, bounded by the remaining budget (crawl's policy).
+    fn to_text_wait(pdf: [u8], budget_ms: u64) -> PdfText fails { PdfError };
 }
 
 /// What `main` found out about pdftotext: where it is, or why there is
@@ -203,8 +213,9 @@ pub fn pdf_setup() -> PdfSetup needs { std.sys.Env, std.sys.Fs } {
     PdfSetup { exe, problem: "", timeout_ms: t * 1000, max_text: m }
 }
 
-/// The poppler-backed `Pdf`. A conversion that finds all four slots taken fails at once instead of
-/// holding an HTTP worker; callers get a deadline and obey it.
+/// The poppler-backed `Pdf`. At most four conversions run at once. `to_text` refuses a taken slot
+/// at once so `serve` does not hold an HTTP worker; `to_text_wait` waits within the caller's budget
+/// so a crawl with more workers than slots does not drop PDFs.
 pub layer Poppler(exe: str, problem: str, timeout_ms: u64, max_text: u64): Pdf needs { std.sys.Process, std.sys.Clock } {
     let slots: std.sync.Semaphore = std.sync.Semaphore.new(PDF_AT_ONCE)
 
@@ -212,9 +223,29 @@ pub layer Poppler(exe: str, problem: str, timeout_ms: u64, max_text: u64): Pdf n
 
     fn to_text(pdf: [u8], budget_ms: u64) -> PdfText fails { PdfError } {
         if exe.len() == 0 { fail PdfError { detail: problem.clone() } }
-        if budget_ms == 0 { fail PdfError { detail: "the time limit ran out before the PDF could be read" } }
-        if !slots.try_acquire_one() { fail PdfError { detail: "too many PDFs are being read; try again" } }
+        if budget_ms == 0 { fail PdfError { detail: "the time limit ran out before the PDF could be read", kind: .Timeout } }
+        if !slots.try_acquire_one() { fail PdfError { detail: "too many PDFs are being read; try again", kind: .Busy } }
         let t = std.num.min(budget_ms, timeout_ms)
+        let r: Result<PdfText, PdfError> = try pdf_to_text(exe, t, max_text, pdf)
+        slots.release(1)
+        r?
+    }
+
+    fn to_text_wait(pdf: [u8], budget_ms: u64) -> PdfText fails { PdfError } {
+        if exe.len() == 0 { fail PdfError { detail: problem.clone() } }
+        if budget_ms == 0 { fail PdfError { detail: "the time limit ran out before the PDF could be read", kind: .Timeout } }
+        let deadline = std.sys.Clock.now() + budget_ms * 1_000_000
+        while !slots.try_acquire_one() {
+            let left = ms_left(deadline)
+            if left == 0 { fail PdfError { detail: "the time limit ran out while waiting for a PDF reader", kind: .Timeout } }
+            if slots.acquire_timeout(1, std.time.millis(left.to_i64())) { break }
+        }
+        let left = ms_left(deadline)
+        if left == 0 {
+            slots.release(1)
+            fail PdfError { detail: "the time limit ran out before the PDF could be read", kind: .Timeout }
+        }
+        let t = std.num.min(left, timeout_ms)
         let r: Result<PdfText, PdfError> = try pdf_to_text(exe, t, max_text, pdf)
         slots.release(1)
         r?
@@ -225,10 +256,12 @@ pub layer Poppler(exe: str, problem: str, timeout_ms: u64, max_text: u64): Pdf n
 pub layer PdfOff(problem: str): Pdf {
     fn enabled() -> bool { false }
     fn to_text(_pdf: [u8], _budget_ms: u64) -> PdfText fails { PdfError } { fail PdfError { detail: problem.clone() } }
+    fn to_text_wait(_pdf: [u8], _budget_ms: u64) -> PdfText fails { PdfError } { fail PdfError { detail: problem.clone() } }
 }
 
 /// The default when no layer is named: PDFs are left alone, as in 0.3.1.
 pub layer PdfNone: Pdf {
     fn enabled() -> bool { false }
     fn to_text(_pdf: [u8], _budget_ms: u64) -> PdfText fails { PdfError } { fail PdfError { detail: "PDFs are off (start fcb with --pdf to read them locally)" } }
+    fn to_text_wait(_pdf: [u8], _budget_ms: u64) -> PdfText fails { PdfError } { fail PdfError { detail: "PDFs are off (start fcb with --pdf to read them locally)" } }
 }

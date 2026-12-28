@@ -93,9 +93,17 @@ pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -
             let left = ms_left(deadline)
             if left == 0 {
                 local_err = "the time limit of ${timeout_ms}ms ran out before the PDF could be read"
-                blocked = true
+                blocked = false
             } else {
-                let pdf = try { Pdf.to_text(r.bytes(), left)? } catch { PdfError { detail } => { local_err = detail; PdfText { text: "", pages: 0 } } }
+                let pdf = try { Pdf.to_text(r.bytes(), left)? } catch {
+                    PdfError { detail, kind } => {
+                        local_err = detail
+                        // A busy local converter or its time limit is not the site refusing us:
+                        // no blocked flag and no cloud retry. An unreadable/scanned PDF is different.
+                        blocked = kind is PdfErrorKind.Unreadable
+                        PdfText { text: "", pages: 0 }
+                    }
+                }
                 if local_err.len() == 0 {
                     let title = pdf_title(final_url)
                     let d = Doc {
@@ -113,8 +121,6 @@ pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -
                         warning: pdf.warning.clone(),
                         blocked: false,
                     }
-                } else {
-                    blocked = true
                 }
             }
         } else if is_text_type(ctype) {

@@ -431,7 +431,7 @@ priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web, Pdf, std.sys.Clock }
     if o.pdf && Pdf.enabled() && looks_pdf(ctype, r.bytes()) {
         let left = ms_left(deadline)
         if left == 0 { return Visit { error: "$u: the time limit of ${o.timeout_ms}ms ran out before the PDF could be read" } }
-        let t = try { Pdf.to_text(r.bytes(), left)? } catch { PdfError { detail } => return Visit { error: "$u: $detail" } }
+        let t = try { Pdf.to_text_wait(r.bytes(), left)? } catch { PdfError { detail, .. } => return Visit { error: "$u: $detail" } }
         let title = pdf_title(u)
         let text = t.text.clone()
         let out = CrawlPage { url: u.clone(), title: title.clone(), warning: t.warning.clone() }
