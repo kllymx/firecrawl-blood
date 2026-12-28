@@ -1,0 +1,97 @@
+/// Extra certificate authorities, added to the ones the system (or macOS build) already trusts.
+/// They never replace them: an incomplete chain from a server (an intermediate it forgot to send)
+/// is the use case, so the extra file may hold intermediates as well as roots.
+namespace fcb
+
+pub struct CaError { pub detail: str }
+
+/// Reads and checks PEM bundles: each file must hold at least one certificate `pkg/tls` accepts.
+pub fn load_extra_ca(paths: Vec<str>) -> std.bytes.Bytes needs { std.sys.Fs } fails { CaError } {
+    let all = std.bytes.Bytes.new()
+    for p in paths {
+        let raw = std.sys.Fs.read(p) catch { e => fail CaError { detail: "cannot read CA file $p: ${std.text.show(e)}" } }
+        let store = tls.TrustStore.from_pem(raw.view_of()) catch { _ => fail CaError { detail: "CA file $p is not a valid PEM certificate bundle" } }
+        if store.len() == 0 { fail CaError { detail: "CA file $p holds no usable certificate" } }
+        all.push_bytes(raw.view_of())
+        all.push_str("\n")
+    }
+    all
+}
+
+/// Decodes every `-----BEGIN CERTIFICATE-----` block of a PEM bundle into DER. `load_extra_ca`
+/// has already verified the bundle, so malformed blocks here are skipped rather than trusted.
+pub fn extra_ca_ders(pem: std.bytes.Bytes) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let raw = pem.view_of()
+    let begin = std.bytes.of_str("-----BEGIN CERTIFICATE-----")
+    let end = std.bytes.of_str("-----END CERTIFICATE-----")
+    let at: u64 = 0
+    loop {
+        let s = std.bytes.find(raw, at, raw.len, begin.view_of())
+        if s >= raw.len { break }
+        let body_start = s + begin.len()
+        if body_start > raw.len { break }
+        let e = std.bytes.find(raw, body_start, raw.len, end.view_of())
+        if e >= raw.len { break }
+        let b64 = std.bytes.Bytes.new()
+        for i in body_start..e {
+            let c = raw[i]
+            let keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                || c == '+' || c == '/' || c == '='
+            if keep { b64.push_byte(c) }
+        }
+        let der = std.enc.base64_decode_vec(b64.view_of(), std.enc.Base64.Standard) catch { std.Malformed { .. } => Vec.new<u8>() }
+        if der.len() > 0 { out.push(der) }
+        at = e + end.len()
+    }
+    out
+}
+
+/// Splits a list of paths on `sep`, trimming whitespace and dropping empty entries.
+pub fn split_ca_paths(v: str, sep: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in v.split(sep) {
+        let t = part.trim()
+        if t.len() > 0 { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Splits `FCB_CA_FILE` with the platform's list separator: `;` on Windows, where `:` is the
+/// drive letter in a path such as `C:\certs\ca.pem`, and `:` everywhere else.
+pub fn split_ca_list_for(v: str, windows: bool) -> Vec<str> {
+    split_ca_paths(v, if windows { ";" } else { ":" })
+}
+
+/// Splits `FCB_CA_FILE` for the host this binary runs on.
+pub fn split_ca_list(v: str) -> Vec<str> {
+    split_ca_list_for(v, std.os.target() is .Windows)
+}
+
+/// Adds `extra` (PEM) to a root source: appended as PEM to a PEM bundle, or decoded to DER and
+/// appended to a native store (Windows CryptoAPI or the macOS Keychain), keeping `ca_only` and
+/// every `denied` certificate. The Keychain-only conflict is refused in `main` when configured.
+pub fn add_extra_roots(move base: std.sys.RootSource, extra: std.bytes.Bytes) -> std.sys.RootSource {
+    if extra.len() == 0 { return base }
+    match move base {
+        std.sys.RootSource.Pem { bytes } => {
+            let b = bytes.clone()
+            b.push_str("\n")
+            b.push_bytes(extra.view_of())
+            std.sys.RootSource.Pem { bytes: b }
+        },
+        std.sys.RootSource.Der { certs, ca_only, denied } => {
+            let merged = certs.clone()
+            for der in move extra_ca_ders(extra) { merged.push(der) }
+            std.sys.RootSource.Der { certs: merged, ca_only, denied: denied.clone() }
+        },
+    }
+}
+
+/// The system roots plus `extra` (PEM), whether the system store is PEM or native DER.
+pub layer ExtraRoots(extra: std.bytes.Bytes): std.sys.TlsRoots needs { std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let base = std.sys.TlsRoots.system_roots()?
+        add_extra_roots(move base, extra)
+    }
+}

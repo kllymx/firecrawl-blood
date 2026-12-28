@@ -1,0 +1,111 @@
+namespace fcb
+
+priv const TEST_CA: str = "-----BEGIN CERTIFICATE-----\nMIIC1TCCAb2gAwIBAgIUfNeAYNjbS1du89s++v5vrnBMYOMwDQYJKoZIhvcNAQEL\nBQAwEjEQMA4GA1UEAwwHVGVzdCBDQTAeFw0yNjEyMjMwODU4NDhaFw0zNjEyMjEw\nODU4NDhaMBIxEDAOBgNVBAMMB1Rlc3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IB\nDwAwggEKAoIBAQCtNHX+natId3Kn8Fp7oG0arkriSlID0th2jlngqMyk33O6loWw\n91ZXdhPd6w9CB+efceECit9aAHCKevz1IFJN3jo1E7P79Ng29AWV+Fzn70omy9Z+\n8EkhvQLIL67grYtf9zTddOcH2WYZ8YRsK4OUTBoTgXY6UpghXT1IvxqKoGFCdvUv\n6Qyak6FRUS6Z5VKCwdtE6E/1LXWCaQ7eFoPkh+GQNzvEGST1cEUepv9wp3d9aa1R\nmcaLo/0uFvoqIdFHu4NvT4KQVRgjxfYSSRQkJFYl8xgHBvqvX4UpDCOSqQ3Vp6bD\nulsLbcEIaFtNC3rxe/TkhLFMZR8rzRB6K8f5AgMBAAGjIzAhMA8GA1UdEwEB/wQF\nMAMBAf8wDgYDVR0PAQH/BAQDAgKEMA0GCSqGSIb3DQEBCwUAA4IBAQCgwjR/BxKt\nDlJ/p5ahfET2lrwQwZXA9ZxXtFzHzRHoWZY9I1eDc21rviHfbux2N2fqXiINMlnN\n6DG5Fwdi/3UWyNtxUBJz0z1hze4tFR3VTqkpaiW5usnYnBZHXpJhFg63tnmu+SQ4\nKXLlSQPnh49WiQpWvk0kcEhzJde/KylUXTkQK4sM49y0c8mli49BOWVOkTa++OyS\nv9+xkXQzoM5XpFUnX6OO+CH4gaylY35bhyY6xV0cl9AL5VMZbXYakOg/TdP3UBHn\nT4wDLDqZ65TUGWyc0nZBC4bAC3A140UviJRPA8OvhscS0PLNlMj6w8dnJmwVMsq0\ndrAZv7z3eX18\n-----END CERTIFICATE-----\n"
+
+test "FCB_CA_FILE lists split on the platform separator and skip blanks" {
+    let l = split_ca_list_for("/a/one.pem: /b/two.pem::  :/c.pem", false)
+    assert l.len() == 3
+    assert l[0] == "/a/one.pem" && l[1] == "/b/two.pem" && l[2] == "/c.pem"
+    assert split_ca_list_for("", false).len() == 0
+    // On Windows a drive letter's colon belongs to the path; `;` separates files.
+    let w = split_ca_list_for("C:\\certs\\ca.pem; D:\\tls\\root.pem;;", true)
+    assert w.len() == 2
+    assert w[0] == "C:\\certs\\ca.pem" && w[1] == "D:\\tls\\root.pem"
+    assert split_ca_list_for("C:\\certs\\ca.pem", true).len() == 1
+    // A colon-separated list of Unix paths is one file name on Windows, not two.
+    assert split_ca_list_for("/a.pem:/b.pem", true).len() == 1
+}
+
+test "split_ca_list uses the host separator" {
+    if std.os.target() is .Windows {
+        let w = split_ca_list("C:\\certs\\ca.pem;D:\\more.pem")
+        assert w.len() == 2 && w[0] == "C:\\certs\\ca.pem" && w[1] == "D:\\more.pem"
+    } else {
+        let l = split_ca_list("/a.pem: /b.pem:")
+        assert l.len() == 2 && l[0] == "/a.pem" && l[1] == "/b.pem"
+    }
+    assert split_ca_list("  ").len() == 0
+}
+
+test "extra CA files are read, checked and concatenated" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/ca1.pem", TEST_CA)?
+        std.sys.write_text("/ca2.pem", TEST_CA)?
+        let ok = load_extra_ca(["/ca1.pem", "/ca2.pem"])?
+        assert ok.len() > 2 * 500
+        assert load_extra_ca([])?.len() == 0
+    }
+}
+
+test "extra CA files that are missing, empty or not PEM are refused, never ignored" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/empty.pem", "")?
+        std.sys.write_text("/junk.pem", "this is not a certificate\n")?
+        std.sys.write_text("/trunc.pem", "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n")?
+        assert (try load_extra_ca(["/missing.pem"])).is_err()
+        assert (try load_extra_ca(["/empty.pem"])).is_err()
+        assert (try load_extra_ca(["/junk.pem"])).is_err()
+        assert (try load_extra_ca(["/trunc.pem"])).is_err()
+    }
+}
+
+test "--ca-file repeats and keeps every file in order" {
+    let a = parse_args(["--ca-file", "/one.pem", "scrape", "https://e.com/", "--ca-file", "/two.pem"])
+    assert a.bad.len() == 0
+    assert a.ca_files.len() == 2 && a.ca_files[0] == "/one.pem" && a.ca_files[1] == "/two.pem"
+}
+
+priv fn pem_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+priv layer TestDerRoots(base: Vec<Vec<u8>>, denial: Vec<Vec<u8>>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        std.sys.RootSource.Der { certs: base.clone(), ca_only: true, denied: denial.clone() }
+    }
+}
+
+test "ExtraRoots adds certificates to PEM roots and never drops the base ones" {
+    provide { std.sys.TlsRoots.Test } {
+        std.sys.TlsRoots.Test.set_pem(std.bytes.of_str(TEST_CA))
+        let extra = pem_bytes(TEST_CA)
+        provide { ExtraRoots(extra) } {
+            let with_extra = tls.TrustStore.system()?
+            assert with_extra.len() == 2
+        }
+        provide { ExtraRoots(std.bytes.Bytes.new()) } {
+            let alone = tls.TrustStore.system()?
+            assert alone.len() == 1
+        }
+    }
+}
+
+test "PEM certificates decode to DER for a native root store" {
+    let ders = extra_ca_ders(pem_bytes(TEST_CA))
+    assert ders.len() == 1
+    assert ders[0].len() > 300
+    assert ders[0][0] == 48
+    assert extra_ca_ders(pem_bytes("not a bundle")).len() == 0
+}
+
+test "ExtraRoots adds certificates to DER roots, keeping ca_only and denied" {
+    let ders = extra_ca_ders(pem_bytes(TEST_CA))
+    assert ders.len() == 1
+    let der = ders[0].clone()
+    let base: Vec<Vec<u8>> = [der.clone()]
+    let denial: Vec<Vec<u8>> = [der.clone()]
+    provide { TestDerRoots(base, denial) } {
+        provide { ExtraRoots(pem_bytes(TEST_CA)) } {
+            let src = std.sys.TlsRoots.system_roots()?
+            let checked = match src {
+                std.sys.RootSource.Der { certs, ca_only, denied } => certs.len() == 2 && certs[1] == der && ca_only && denied.len() == 1 && denied[0] == der,
+                std.sys.RootSource.Pem { .. } => false,
+            }
+            assert checked
+            let store = tls.TrustStore.system()?
+            assert store.len() == 2
+        }
+    }
+}

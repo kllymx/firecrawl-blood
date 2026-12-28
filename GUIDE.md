@@ -20,7 +20,7 @@ export FIRECRAWL_CLOUD=off
 ./fcb serve --port 3002                          # POST /v2/scrape (and /v1/scrape) on 127.0.0.1
 ```
 
-Flags follow Local's: `--limit` (crawl 100, map 5000), `--max-depth`, `--entire-domain`, `--concurrency` (8, max 64), `--out`, `--ignore-robots`, `--timeout MS`, `--public-only`.
+Flags follow Local's: `--limit` (crawl 100, map 5000), `--max-depth`, `--entire-domain`, `--concurrency` (8, max 64), `--out`, `--ignore-robots`, `--timeout MS`, `--public-only`, `--ca-file FILE` (see [Extra certificate authorities](#extra-certificate-authorities)).
 
 `crawl` runs `--concurrency` workers. Each one fetches a page, converts it and queues its links, and pages come back in queue order. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses. Without `--out` it prints one JSON document with every page.
 
@@ -55,7 +55,13 @@ fcb doesn't send these to the cloud: a private, loopback or link-local address, 
 - On the command line, `scrape`, `crawl` and `map` can reach your LAN, as Local's do. `--public-only` turns that off.
 - **Markdown from a page is still untrusted.** The links fcb writes lead only to `http`, `https`, `mailto` and `tel` addresses, its images only to `http` and `https`, and neither an address nor brackets in a link's text can end the link early. The rest is the page's own words, as in Local: text that is itself Markdown or HTML comes through as written, and so do pages served as plain text or Markdown. Sanitize it before you render it.
 - A sitemap on another site, such as a CDN, is read only over https and never from a private address, whoever names it: robots.txt, a redirect or a sitemap index. The pages it lists are crawled only if they are on the site you asked for.
-- **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA.
+- **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain and cannot be combined with extra CA files (`--ca-file`/`FCB_CA_FILE`). The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA.
+
+## Extra certificate authorities
+
+`--ca-file FILE` (repeatable) or `FCB_CA_FILE` adds certificate authorities to the trusted ones. Use it for servers that send an incomplete chain (a missing intermediate). The file must be a PEM bundle holding at least one certificate; a missing, empty or non-PEM file stops the run. The extra certificates are never a replacement: they are appended to the roots already trusted (the system store, or on macOS the compiled-in Mozilla list and the Keychain fallback). A bundle added to repair one server is trusted as an anchor **for every host and every TLS connection, including the Firecrawl cloud request**: keep the file short.
+
+In `FCB_CA_FILE` several files are separated by `:` on Unix and by `;` on Windows, because a Windows path such as `C:\certs\ca.pem` contains a colon of its own. `--ca-file` can be given as many times as needed on every system.
 
 ## Limits
 
@@ -79,7 +85,7 @@ sh install.sh --version 0.0.24          # about 240 MB in ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood pkg fetch     # the http package, pinned to v0.0.24 in package.lock
-blood test          # ok ... passed=43 failed=0
+blood test          # ok ... passed=51 failed=0
 blood build         # writes ./fcb (optimized; about 6 s on an M5 Max, 22 s on a 4-core VM)
 ```
 
@@ -104,6 +110,7 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 |---|---|
 | `main.blood` | CLI, JSON envelopes, `crawl --out` files |
 | `fetch.blood` | Request headers, redirects, gzip, certificate roots, the metadata-address guard |
+| `roots_extra.blood` | `--ca-file` / `FCB_CA_FILE`, added to the system roots |
 | `charset.blood` | Text from bytes in any charset a page declares |
 | `scrape.blood` | One page: fetch, block detection, Cloud fallback |
 | `cloud.blood` | Firecrawl Cloud fallback |
