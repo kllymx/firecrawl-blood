@@ -6,10 +6,17 @@ priv const HELP: str = "fcb ${VERSION}: Firecrawl Local's scrape, crawl and map,
 usage:
   fcb scrape <url>... [--markdown] [--full-page] [--timeout MS] [--public-only]
   fcb crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--concurrency N]
+                  [--delay MS] [--per-domain N] [--retry-budget MS]
                   [--out DIR] [--ignore-robots] [--full-page] [--public-only]
   fcb map <url> [--limit N] [--search TEXT] [--public-only]
   fcb serve [--port 3002] [--allow-private] [--allowed-host NAME]...
                   POST /v2/scrape on 127.0.0.1
+
+Politeness (crawl): --delay MS pause between request starts (500), --per-domain N
+connections at once (2). A robots.txt Crawl-delay only raises the pause (up to 30 s,
+sitemaps included); it never lowers it. 429 and 503 are retried once per page after
+Retry-After (seconds or an HTTP date), at most 60 s per response and at most
+--retry-budget MS (30000) in all for the crawl; a Retry-After beyond either is not waited for.
 
 Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried
 through Firecrawl cloud, as Firecrawl Local does. FIRECRAWL_CLOUD=off turns that off;
@@ -31,6 +38,9 @@ priv struct Args {
     concurrency: u64 = 8
     out: str = ""
     ignore_robots: bool = false
+    delay_ms: u64 = 500
+    per_domain: u64 = 2
+    retry_budget_ms: u64 = 30_000
     search: str = ""
     repeat: u64 = 1
     port: u16 = 3002
@@ -75,6 +85,9 @@ priv fn parse_args(argv: Vec<str>) -> Args {
         else if x == "--allow-private" { a.allow_private = true }
         else if x == "--entire-domain" { a.entire_domain = true }
         else if x == "--ignore-robots" { a.ignore_robots = true }
+        else if x == "--delay" && has_next { a.delay_ms = num_flag(mut a, x, next, MS_MAX); i += 1 }
+        else if x == "--per-domain" && has_next { a.per_domain = std.num.max(num_flag(mut a, x, next, 64), 1); i += 1 }
+        else if x == "--retry-budget" && has_next { a.retry_budget_ms = num_flag(mut a, x, next, MS_MAX); i += 1 }
         else if x == "--json" { }
         else if (x == "--timeout") && has_next { a.timeout_ms = num_flag(mut a, x, next, MS_MAX); i += 1 }
         else if (x == "--limit" || x == "-l") && has_next { a.limit = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
@@ -150,7 +163,7 @@ priv fn cmd_scrape(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, s
     if failed { 1 } else { 0 }
 }
 
-priv fn cmd_map(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio } {
+priv fn cmd_map(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Clock } {
     let limit = if a.limit == 0 { 5000 } else { a.limit }
     let links = map_site(a.targets[0], limit, a.search)
     say("{\"success\":true,\"links\":[")
@@ -171,9 +184,13 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, st
         ignore_robots: a.ignore_robots,
         main_only: !a.full,
         want_json: a.out.len() == 0,
+        delay_ms: a.delay_ms,
+        per_domain: a.per_domain,
+        retry_budget_ms: a.retry_budget_ms,
     }
     let t0 = std.sys.Clock.now()
     let res = crawl_site(a.targets[0], o)
+    if res.notice.len() > 0 { std.sys.Stdio.eprintln(res.notice) }
     let ms = (std.sys.Clock.now() - t0) / 1_000_000
     let cs = (ms % 1000) / 10
     let secs = if cs < 10 { "${ms / 1000}.0$cs" } else { "${ms / 1000}.$cs" }

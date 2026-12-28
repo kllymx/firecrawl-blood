@@ -53,7 +53,7 @@ def big_robots():
     s = Site({"/robots.txt": "User-agent: *\n" + "Disallow: /zz/*/x\n" * 200000, "/": links(*[f"/p{i}" for i in range(1000)]), "/p0": "<p>x</p>"}); t = time.time(); r = crawl(s, "--limit", "2")
     check("a robots.txt of 3.6 MB does not stall the crawl", r.returncode == 0 and time.time() - t < 15, (r.returncode, time.time() - t))
 def chain():
-    s = Site(lambda p: "" if p == "/robots.txt" else (302, {"Location": f"/r{int(p[2:] or 0) + 1 if p.startswith('/r') else 1}"}, "")); r = crawl(s, "--limit", "5", timeout=10)
+    s = Site(lambda p: "" if p == "/robots.txt" else (302, {"Location": f"/r{int(p[2:] or 0) + 1 if p.startswith('/r') else 1}"}, "")); r = crawl(s, "--limit", "5", timeout=20)
     check("a redirect chain ends", r.returncode == 0 and len(s.log) < 30 and "redirects" in r.stdout, (r.returncode, len(s.log)))
 def bare():
     s = Site({"/robots.txt": "User-agent: *\nDisallow: /docs\nAllow: /docs/\nDisallow: /*.json$", "/": links("/docs/", "/a.json/")}); crawl(s); check("robots: what is asked for is what was allowed", not [p for p in s.log if p in ("/docs", "/a.json")], s.log)

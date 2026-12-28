@@ -62,6 +62,8 @@ pub struct Robots {
     /// is not ours to use, so these can forbid more than `rules` and never allow more.
     kin: Rules = Rules {}
     pub sitemaps: Vec<str> = []
+    /// Crawl-delay, in ms (0 when absent), at most 30 s.
+    pub delay_ms: u64 = 0
 }
 
 /// The names fcb answers to: its own, and Firecrawl Local's, whose page its User-Agent links to.
@@ -136,6 +138,17 @@ priv fn robots_line(raw: str) -> (str, str) {
     (std.text.lower(line[..end]), val)
 }
 
+/// The longest pause a robots.txt gets.
+pub const DELAY_MAX_MS: u64 = 30_000
+
+/// A Crawl-delay in ms; decimals are common.
+pub fn delay_of(v: str) -> u64 {
+    let secs = std.num.parse_f64(v.trim()) ?? 0.0
+    if !(secs > 0.0) { return 0 }
+    if secs >= 30.0 { return DELAY_MAX_MS }
+    (secs * 1000.0).to_u64()
+}
+
 pub fn parse_robots(text: str) -> Robots {
     let star = Rules {}
     let ours = Rules {}
@@ -144,8 +157,13 @@ pub fn parse_robots(text: str) -> Robots {
     let have_ours = false
     // A file that names no crawler is for all of them, as Local reads it.
     let agents: Vec<str> = ["*"]
+    let delay_agents: Vec<str> = ["*"]
     let named = false
     let in_rules = false
+    let after_directive = false
+    let star_delay: u64 = 0
+    let fc_delay: u64 = 0
+    let have_fc_delay = false
     let body = if text.starts_with("\u{feff}") { text[3..].clone() } else { text.clone() }
     body = body.replace("\r", "\n")
     if body.len() > ROBOTS_MAX {
@@ -157,23 +175,36 @@ pub fn parse_robots(text: str) -> Robots {
         let (key, val) = robots_line(raw)
         if key == "sitemap" { sitemaps.push(val); continue }
         if key == "user-agent" {
-            if !named { named = true; star = Rules {}; agents = [] }
+            if !named { named = true; star = Rules {}; agents = []; delay_agents = []; star_delay = 0 }
             if in_rules { agents = []; in_rules = false }
+            if after_directive { delay_agents = []; after_directive = false }
             let agent = std.text.lower(val)
             if our_name(agent) { have_ours = true }
-            agents.push(agent)
+            agents.push(agent.clone())
+            delay_agents.push(agent)
+            continue
+        }
+        if key == "crawl-delay" {
+            let ms = delay_of(val)
+            for a in delay_agents {
+                if our_name(a) || a.starts_with("firecrawl") { fc_delay = ms; have_fc_delay = true }
+                if a == "*" { star_delay = ms }
+            }
+            after_directive = true
             continue
         }
         if key != "allow" && key != "disallow" { continue }
         in_rules = true
+        after_directive = true
         val = rule_form(val)
         for a in agents {
             if our_name(a) { add_rule(mut ours, key, val) } else if a.starts_with("firecrawl") { add_rule(mut kin, key, val) }
             if a == "*" { add_rule(mut star, key, val) }
         }
     }
-    if have_ours { return Robots { rules: ours, sitemaps } }
-    Robots { rules: star, kin, sitemaps }
+    let delay_ms = if have_fc_delay { fc_delay } else { star_delay }
+    if have_ours { return Robots { rules: ours, sitemaps, delay_ms } }
+    Robots { rules: star, kin, sitemaps, delay_ms }
 }
 
 /// Whether `path` matches a robots pattern (prefix, with * wildcards and a trailing $). Walks both
@@ -239,12 +270,17 @@ pub fn load_robots(origin: str) -> Robots needs { Web } {
 
 /// A sitemap. One on another site, such as a CDN, is read only over https and never from a private
 /// address, so that a stranger's robots.txt cannot poke at this network.
-priv fn fetch_sitemap(url: str, domain: str) -> Option<http.ClientResponse> needs { Web, http.HostLookup } {
+priv fn pause_ns(ns: u64) needs { std.sys.Clock } {
+    if ns > 0 { std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() }) }
+}
+
+priv fn fetch_sitemap(url: str, domain: str, delay_ms: u64) -> Option<http.ClientResponse> needs { Web, http.HostLookup, std.sys.Clock } {
     let at = url.clone()
     for _ in 0..(HOPS_MAX + 1) {
         let u = std.url.parse(at) catch { std.Malformed { .. } => return .None }
         if u.scheme != "http" && u.scheme != "https" { return .None }
         if site_domain(host_key(at)) != domain && (u.scheme != "https" || is_private_url(at)) { return .None }
+        pause_ns(delay_ms * 1_000_000)
         let r = Web.send(request(at, 15_000), false) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None }
         if r.is_ok() { return .Some(r) }
         if r.status < 300 || r.status >= 400 { return .None }
@@ -254,7 +290,7 @@ priv fn fetch_sitemap(url: str, domain: str) -> Option<http.ClientResponse> need
 }
 
 /// URLs from the site's sitemaps, following sitemap indexes, up to `cap`.
-pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64) -> Vec<str> needs { Web, http.HostLookup } {
+pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64, delay_ms: u64) -> Vec<str> needs { Web, http.HostLookup, std.sys.Clock } {
     let domain = site_domain(host_key(origin))
     let queue: Vec<str> = extra.clone()
     queue.push("$origin/sitemap.xml")
@@ -265,7 +301,7 @@ pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64) -> Vec<str> needs { 
         let sm = queue[qi].clone()
         qi += 1
         if !seen_files.insert(sm.clone()) { continue }
-        let .Some(r) = fetch_sitemap(sm, domain) else { continue }
+        let .Some(r) = fetch_sitemap(sm, domain, delay_ms) else { continue }
         let xml = body_text(mut r) ?? ""
         let is_index = xml.contains("<sitemapindex")
         for u in move locs(xml) {
@@ -276,13 +312,13 @@ pub fn sitemap_urls(origin: str, extra: Vec<str>, cap: u64) -> Vec<str> needs { 
 }
 
 /// URLs from the site's sitemaps plus the links on the start page, subdomains included.
-pub fn map_site(start: str, limit: u64, search: str) -> Vec<str> needs { Web, http.HostLookup } {
+pub fn map_site(start: str, limit: u64, search: str) -> Vec<str> needs { Web, http.HostLookup, std.sys.Clock } {
     let seed = std.url.parse(start) catch { std.Malformed { .. } => return [] }
     let origin = seed.origin()
     let home = host_key(start)
     let domain = site_domain(home)
     let robots = load_robots(origin)
-    let candidates = sitemap_urls(origin, robots.sitemaps, limit * 2)
+    let candidates = sitemap_urls(origin, robots.sitemaps, limit * 2, 0)
     let r = fetch(start, 30_000) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => http.ClientResponse { status: 0 } }
     if r.is_ok() {
         let final_url = if r.url.len() > 0 { r.url.clone() } else { start.clone() }
@@ -342,6 +378,11 @@ pub struct CrawlOpts {
     pub main_only: bool = true
     /// Fill `CrawlPage.json` (the API document) instead of `CrawlPage.markdown`.
     pub want_json: bool = false
+    /// Politeness: pause between request starts in ms, and connections open at once.
+    pub delay_ms: u64 = 0
+    pub per_domain: u64 = 64
+    /// Total ms a crawl may spend waiting out Retry-After in all.
+    pub retry_budget_ms: u64 = 30_000
 }
 
 pub struct CrawlPage {
@@ -356,6 +397,8 @@ pub struct CrawlOutcome {
     pub pages: Vec<CrawlPage> = []
     pub errors: Vec<str> = []
     pub robots_blocked: Vec<str> = []
+    /// Something to tell the user, such as a robots.txt that raised the pause.
+    pub notice: str = ""
 }
 
 priv fn in_scope(u: str, seed_host: str, seed_path: str, prefix: str, entire: bool) -> bool {
@@ -388,6 +431,10 @@ priv struct Frontier {
     pages: Vec<CrawlPage> = []
     errors: Vec<str> = []
     blocked: Vec<str> = []
+    /// Ms spent waiting out Retry-After so far.
+    retry_used_ms: u64 = 0
+    /// When the next request may start (monotonic ns).
+    next_ns: u64 = 0
 }
 
 /// What does not change during a crawl.
@@ -397,6 +444,7 @@ priv struct Site {
     prefix: str
     robots: Robots
     o: CrawlOpts
+    delay_ns: u64
 }
 
 /// What fetching one job produced.
@@ -405,12 +453,78 @@ priv struct Visit {
     links: Vec<str> = []
     redirect: str = ""
     error: str = ""
+    retry: bool = false
+    retry_ms: u64 = 0
 }
 
-priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web } {
+/// The longest pause a single Retry-After may ask for.
+pub const RETRY_MAX_S: u64 = 60
+
+priv fn month_index(m: str) -> u64 {
+    let l = std.text.lower(m.trim())
+    if l == "jan" { return 1 } else if l == "feb" { return 2 } else if l == "mar" { return 3 }
+    else if l == "apr" { return 4 } else if l == "may" { return 5 } else if l == "jun" { return 6 }
+    else if l == "jul" { return 7 } else if l == "aug" { return 8 } else if l == "sep" { return 9 }
+    else if l == "oct" { return 10 } else if l == "nov" { return 11 } else if l == "dec" { return 12 }
+    0
+}
+
+/// Seconds since the epoch of an IMF-fixdate, or -1 when it is not one.
+priv fn parse_http_date(s: str) -> i64 {
+    let t = s.trim()
+    let comma = t.find(",") ?? return -1
+    let rest = t[(comma + 1)..].trim()
+    let toks: Vec<str> = []
+    for x in rest.split(" ") { if x.len() > 0 { toks.push(x.clone()) } }
+    if toks.len() != 5 { return -1 }
+    let gmt = std.text.lower(toks[4])
+    if gmt != "gmt" && gmt != "utc" { return -1 }
+    let day = std.num.parse_u64(toks[0]) catch { std.Overflow { .. } | std.Malformed { .. } => return -1 }
+    let mon = month_index(toks[1])
+    let year = std.num.parse_u64(toks[2]) catch { std.Overflow { .. } | std.Malformed { .. } => return -1 }
+    if mon == 0 || year < 1970 || year > 9999 { return -1 }
+    let hms = toks[3].split(":")
+    if hms.len() != 3 { return -1 }
+    let hh = std.num.parse_u64(hms[0]) catch { std.Overflow { .. } | std.Malformed { .. } => return -1 }
+    let mm = std.num.parse_u64(hms[1]) catch { std.Overflow { .. } | std.Malformed { .. } => return -1 }
+    let ss = std.num.parse_u64(hms[2]) catch { std.Overflow { .. } | std.Malformed { .. } => return -1 }
+    if hh > 23 || mm > 59 || ss > 60 { return -1 }
+    let date = std.time.date(year.to_i32(), std.time.Month(mon.to_u8()), std.time.Day(day.to_u8())) catch { std.Malformed { .. } => return -1 }
+    std.time.days_from_civil(date) * 86400 + hh.to_i64() * 3600 + mm.to_i64() * 60 + ss.to_i64()
+}
+
+priv fn retry_date_wait(v: str) -> Option<u64> needs { std.sys.Clock } {
+    let when = parse_http_date(v)
+    if when < 0 { return .None }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let wait = when - now
+    if wait <= 0 { return .Some(0) }
+    if wait > RETRY_MAX_S.to_i64() { return .None }
+    .Some(wait.to_u64())
+}
+
+/// The wait a 429 or 503 asks for, in seconds, when the header is valid and within the cap.
+pub fn retry_wait(r: http.ClientResponse) -> Option<u64> needs { std.sys.Clock } {
+    if r.status != 429 && r.status != 503 { return .None }
+    let v = (r.header("Retry-After") ?? "").trim()
+    if v.len() == 0 { return .None }
+    let secs = std.num.parse_u64(v) catch {
+        std.Overflow { .. } => return .None,
+        std.Malformed { .. } => return retry_date_wait(v),
+    }
+    if secs > RETRY_MAX_S { return .None }
+    .Some(secs)
+}
+
+priv fn visit(job: Job, o: CrawlOpts, again: bool) -> Visit needs { Web, std.sys.Clock } {
     let u = job.url.clone()
     let r = fetch_page(u, 30_000, false) catch { e => return Visit { error: "$u: ${std.text.show(e)}" } }
     let status = r.status.to_u64()
+    if again && (status == 429 || status == 503) {
+        if retry_wait(r) is .Some(wait) {
+            return Visit { error: "$u: HTTP $status", retry: true, retry_ms: wait * 1000 }
+        }
+    }
     if status >= 300 && status < 400 {
         let next = std.url.resolve(u, r.header("Location") ?? "") catch { std.Malformed { .. } => return Visit { error: "$u: bad redirect" } }
         return Visit { redirect: next.href() }
@@ -459,11 +573,42 @@ priv fn dispatch(mut f: Frontier, ch: std.sync.Channel<u64>, limit: u64) {
     if f.active == 0 { ch.close() }
 }
 
-priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web } {
+/// Waits until the next request to the site may start: at least `delay_ns` after the one before.
+/// A pause that the site asked for meanwhile counts too.
+priv fn take_turn(m: std.sync.Mutex<Frontier>, delay_ns: u64) needs { std.sys.Clock } {
+    loop {
+        let wait = m.with { mut f =>
+            let now = std.sys.Clock.now()
+            if f.next_ns <= now { f.next_ns = now + delay_ns; 0 } else { f.next_ns - now }
+        }
+        if wait == 0 { return }
+        pause_ns(wait)
+    }
+}
+
+priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web, std.sys.Clock } {
     loop {
         let i = ch.recv() catch { std.sync.ChannelClosed { .. } => break }
         let job = m.with { mut f => f.jobs[i].clone() }
-        let v = visit(job, s.o)
+        take_turn(m, s.delay_ns)
+        let v = visit(job, s.o, true)
+        if v.retry {
+            let wait_ms = v.retry_ms
+            let go = m.with { mut f =>
+                if f.retry_used_ms + wait_ms > s.o.retry_budget_ms { false } else {
+                    f.retry_used_ms += wait_ms
+                    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+                    if until > f.next_ns { f.next_ns = until }
+                    true
+                }
+            }
+            if !go {
+                v = Visit { error: v.error }
+            } else {
+                take_turn(m, s.delay_ns)
+                v = visit(job, s.o, false)
+            }
+        }
         let fresh: Vec<str> = []
         if v.links.len() > 0 {
             fresh = m.with { mut f =>
@@ -499,31 +644,38 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
 
 /// Crawls from `start` with `o.concurrency` workers. Each one fetches a page, converts it on its
 /// own thread and queues the links it finds. Pages come back in the order they were queued.
-pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.HostLookup, std.tasks.Tasks } {
+pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.HostLookup, std.tasks.Tasks, std.sys.Clock } {
     let seed = std.url.parse(start) catch { std.Malformed { .. } => return CrawlOutcome { errors: ["bad url $start"] } }
     let origin = seed.origin()
     let robots = if o.ignore_robots { Robots {} } else { load_robots(origin) }
     let extra = robots.sitemaps.clone()
-    let s = Site { host: host_key(start), path: seed.path.clone(), prefix: scope_prefix(seed.path), robots, o: o.clone() }
+    // robots.txt can ask for a longer pause than the caller did, up to 30 s.
+    let delay_ms = std.num.max(o.delay_ms, robots.delay_ms)
+    let notice = if delay_ms > o.delay_ms { "robots.txt asks for a $delay_ms ms pause between requests; using it" } else { "" }
+    let s = Site { host: host_key(start), path: seed.path.clone(), prefix: scope_prefix(seed.path), robots, o: o.clone(), delay_ns: delay_ms * 1_000_000 }
     let f = Frontier { raw: [], visited: [] }
     f.visited.insert(canonical(start))
     // The start page is asked about like any other.
     if robots_allowed(s.robots, filter_target(start)) { f.jobs.push(Job { url: start.clone() }) } else { f.blocked.push(start.clone()) }
-    let (keep, blocked) = sift(sitemap_urls(origin, extra, o.limit * 4), s)
+    let (keep, blocked) = sift(sitemap_urls(origin, extra, o.limit * 4, delay_ms), s)
+    // The pages take turns after the sitemaps, not on top of them.
+    f.next_ns = std.sys.Clock.now() + delay_ms * 1_000_000
     for k in keep { if f.visited.insert(k.clone()) { f.jobs.push(Job { url: k.clone(), depth: 1 }) } }
     for k in blocked { if f.visited.insert(k.clone()) { f.blocked.push(k.clone()) } }
     let ch: std.sync.Channel<u64> = std.sync.Channel.unbounded()
     dispatch(mut f, ch, o.limit)
     let m = std.sync.Mutex.new(f)
+    let most = if o.per_domain == 0 { 1 } else { o.per_domain }
+    let workers_n = std.num.max(1, std.num.min(o.concurrency, most))
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..o.concurrency { workers.push(fork { crawl_worker(m, ch, s) }) }
+        for _ in 0..workers_n { workers.push(fork { crawl_worker(m, ch, s) }) }
         for w in move workers { std.tasks.Task.join_ok(move w) }
     }
     ch.release()
     let done = std.sync.Mutex.into_inner(move m)
     done.pages.sort_unstable_by(|a, b| a.order.cmp(b.order))
-    CrawlOutcome { pages: done.pages, errors: done.errors, robots_blocked: done.blocked }
+    CrawlOutcome { pages: done.pages, errors: done.errors, robots_blocked: done.blocked, notice }
 }
 
 /// Local's file name: a 4-digit index and the URL with unsafe characters as underscores.

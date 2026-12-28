@@ -59,7 +59,7 @@ priv fn site() -> http.ClientStubConfig {
 }
 
 test "crawl visits each page once, in order, and keeps out of what robots.txt forbids" {
-    provide { Names, http.Client.Stub(site()), Direct, std.tasks.PoolTasks } {
+    provide { Names, std.sys.Clock.Fixed, http.Client.Stub(site()), Direct, std.tasks.PoolTasks } {
         let r = crawl_site("https://e.com/", CrawlOpts { concurrency: 4 })
         assert r.pages.len() == 4
         assert r.pages[0].url == "https://e.com/"
@@ -86,14 +86,14 @@ priv fn far_site(at: str) -> http.ClientStubConfig {
 test "a sitemap on another site is read over https only, never from a private address, and lists pages of this site only" {
     let cases: Vec<(str, u64)> = [("https://cdn.example.net", 2), ("http://cdn.example.net", 1), ("https://wiki.example.com", 1), ("https://10.0.0.8", 1), ("https://nas.local", 1)]
     for (at, pages) in cases {
-        provide { Names, http.Client.Stub(far_site(at)), Direct, std.tasks.PoolTasks } {
+        provide { Names, std.sys.Clock.Fixed, http.Client.Stub(far_site(at)), Direct, std.tasks.PoolTasks } {
             assert crawl_site("https://e.com/", CrawlOpts {}).pages.len() == pages
         }
     }
 }
 
 test "crawl stops at the limit, and a failed page gives its place back" {
-    provide { Names, http.Client.Stub(site()), Direct, std.tasks.PoolTasks } {
+    provide { Names, std.sys.Clock.Fixed, http.Client.Stub(site()), Direct, std.tasks.PoolTasks } {
         assert crawl_site("https://e.com/", CrawlOpts { limit: 2, concurrency: 8 }).pages.len() == 2
         assert crawl_site("https://e.com/", CrawlOpts { limit: 4, concurrency: 8 }).pages.len() == 4
         assert crawl_site("https://e.com/", CrawlOpts { max_depth: 0, concurrency: 8 }).pages.len() == 1
@@ -104,12 +104,12 @@ test "an unknown certificate authority falls back to the outer Web; other failur
     let ok: http.StubReply = .Ok { status: 200 }
     let unknown: http.StubReply = .Err { kind: .Tls { kind: .UnknownCa, detail: "" } }
     let expired: http.StubReply = .Err { kind: .Tls { kind: .Expired, detail: "" } }
-    provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(ok) }), Direct } {
-        provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(unknown) }), OrOuter } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(ok) }), Direct } {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(unknown) }), OrOuter } {
             let r = Web.send(request("https://e.com/", 1000), false)?
             assert r.status == 200
         }
-        provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(expired) }), OrOuter } {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(expired) }), OrOuter } {
             let failed = try { Web.send(request("https://e.com/", 1000), false)?; false } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => true }
             assert failed
         }
@@ -221,7 +221,7 @@ test "a URL that only this network knows is never sent to the cloud" {
     let refused: http.StubReply = .Ok { status: 401, body: std.bytes.of_str("<p>Sign in</p>") }
     let down: http.StubReply = .Err { kind: .Tls { kind: .Expired, detail: "" } }
     for reply in [refused, down] {
-        provide { Names, http.Client.Stub(http.ClientStubConfig { routes: [cloud.clone()], default_reply: .Some(reply.clone()) }), Direct } {
+        provide { Names, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig { routes: [cloud.clone()], default_reply: .Some(reply.clone()) }), Direct } {
             for u in [
                 "http://127.0.0.1:3000/x", "http://2130706433/", "http://10.0.0.8/", "http://192.168.1.1/", "http://100.64.0.1/", "http://[::1]/", "http://[fd00::1]/", "http://[::ffff:10.0.0.1]/", "http://169.254.169.254/",
                 "http://localhost:3000/", "http://LOCALHOST./", "http://wiki/", "http://app.localhost/", "http://printer.local/", "http://db.internal/", "http://nas.home.arpa/", "http://box.lan./",

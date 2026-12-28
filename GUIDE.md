@@ -22,7 +22,13 @@ export FIRECRAWL_CLOUD=off
 
 Flags follow Local's: `--limit` (crawl 100, map 5000), `--max-depth`, `--entire-domain`, `--concurrency` (8, max 64), `--out`, `--ignore-robots`, `--timeout MS`, `--public-only`.
 
-`crawl` runs `--concurrency` workers. Each one fetches a page, converts it and queues its links, and pages come back in queue order. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses. Without `--out` it prints one JSON document with every page.
+### Politeness
+
+`crawl` is polite by default: `--delay MS` is the pause between request starts (500 ms) and `--per-domain N` the most connections open at once (2). A `Crawl-delay` in robots.txt only raises the pause (up to 30 seconds, decimal values allowed); it never lowers it. The pause covers sitemaps too, so a slow site's `sitemap.xml` and its sitemaps are not fetched back to back.
+
+A `429` or `503` reply is retried once per page after `Retry-After`, given in seconds or as an HTTP `IMF-fixdate`. Two limits apply: at most 60 seconds are waited for a single reply, and `--retry-budget MS` caps the total wait for the whole crawl (30000 ms by default). A `Retry-After` beyond either limit is not waited for and the page is reported as an error. The wait holds the whole crawl back, not just the worker that saw it.
+
+`crawl` runs `--concurrency` workers (at most `--per-domain`). Each one fetches a page, converts it and queues its links, and pages come back in queue order. `--out` writes `0001-docs.firecrawl.dev_page.md` files with `url` and `title` front matter, the same names Local uses. Without `--out` it prints one JSON document with every page.
 
 `map` lists subdomains too. The [Public Suffix List](https://publicsuffix.org/) decides where a site ends, as in Local: `docs.example.co.uk` belongs to `example.co.uk`, but `someone.github.io` and `another.github.io` are separate sites.
 
