@@ -37,12 +37,27 @@ pub fn fetch(url: str, timeout_ms: u64) -> http.ClientResponse needs { Web } fai
     Web.send(request(url, timeout_ms), true)?
 }
 
+/// First GET of a page to convert, markdown welcome.
+pub fn fetch_page_markdown(url: str, timeout_ms: u64, follow: bool) -> http.ClientResponse needs { Web } fails { http.ClientError } {
+    Web.send(request_for(url, timeout_ms, ACCEPT_PAGE), follow)?
+}
+
+/// A page asked for a second time, for HTML alone.
+pub fn fetch_page_html(url: str, timeout_ms: u64, follow: bool) -> http.ClientResponse needs { Web } fails { http.ClientError } {
+    Web.send(request(url, timeout_ms), follow)?
+}
+
+/// Whether a first reply to a page is a refusal worth asking once more for HTML alone.
+pub fn page_asks_again(status: u16) -> bool {
+    status >= 400 && status < 500 && status != 429
+}
+
 /// GET of a page to convert, markdown welcome. A site that refuses with a 4xx is asked once more
 /// for HTML alone, unless it said to slow down; if that is refused too, the first reply stands.
 pub fn fetch_page(url: str, timeout_ms: u64, follow: bool) -> http.ClientResponse needs { Web } fails { http.ClientError } {
-    let r = Web.send(request_for(url, timeout_ms, ACCEPT_PAGE), follow)?
-    if r.status < 400 || r.status >= 500 || r.status == 429 { return r }
-    let html = Web.send(request(url, timeout_ms), follow) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return r }
+    let r = fetch_page_markdown(url, timeout_ms, follow)?
+    if !page_asks_again(r.status) { return r }
+    let html = fetch_page_html(url, timeout_ms, follow) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return r }
     if html.status < 400 { html } else { r }
 }
 

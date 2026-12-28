@@ -3,7 +3,10 @@ namespace fcb
 test "robots.txt Crawl-delay is read for our group or for *, and capped at 30 s" {
     assert parse_robots("User-agent: *\nCrawl-delay: 5\nDisallow: /x\n").delay_ms == 5000
     assert parse_robots("User-agent: Googlebot\nCrawl-delay: 9\n\nUser-agent: *\nCrawl-delay: 3\n").delay_ms == 3000
-    assert parse_robots("User-agent: *\nCrawl-delay: 5\n\nUser-agent: FirecrawlBot\nCrawl-delay: 1\n").delay_ms == 1000
+    assert parse_robots("User-agent: *\nCrawl-delay: 5\n\nUser-agent: FirecrawlBot\nCrawl-delay: 1\n").delay_ms == 5000
+    assert parse_robots("User-agent: *\nCrawl-delay: 5\n\nUser-agent: FirecrawlAgent\nCrawl-delay: 1\n").delay_ms == 5000
+    assert parse_robots("User-agent: *\nCrawl-delay: 5\n\nUser-agent: FirecrawlBlood\nCrawl-delay: 1\n").delay_ms == 1000
+    assert parse_robots("User-agent: *\nCrawl-delay: 5\n\nUser-agent: FirecrawlLocal/0.3.1\nCrawl-delay: 1\n").delay_ms == 1000
     assert parse_robots("User-agent: *\nDisallow: /x\n").delay_ms == 0
     assert parse_robots("User-agent: *\nCrawl-delay: 1.5\n").delay_ms == 1500
     assert parse_robots("User-agent: *\nCrawl-delay: -1\n").delay_ms == 0
@@ -14,7 +17,9 @@ test "robots.txt Crawl-delay is read for our group or for *, and capped at 30 s"
     assert parse_robots("User-agent: a\nUser-agent: *\nCrawl-delay: 2\n").delay_ms == 2000
     // a group for us with nothing but a pause leaves the rules for everybody in force
     let ours = parse_robots("User-agent: *\nDisallow: /p\nCrawl-delay: 9\n\nUser-agent: FirecrawlAgent\nCrawl-delay: 1\n")
-    assert !robots_allowed(ours, "/p") && ours.delay_ms == 1000
+    assert !robots_allowed(ours, "/p") && ours.delay_ms == 9000
+    let named = parse_robots("User-agent: FirecrawlBlood\nCrawl-delay: 0.5\n")
+    assert named.delay_ms == 500
     // a Crawl-delay does not end the list of agents that the rules below are for
     assert !robots_allowed(parse_robots("User-agent: *\nCrawl-delay: 1\nUser-agent: otherbot\nDisallow: /p\n"), "/p")
 }

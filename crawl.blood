@@ -187,7 +187,9 @@ pub fn parse_robots(text: str) -> Robots {
         if key == "crawl-delay" {
             let ms = delay_of(val)
             for a in delay_agents {
-                if our_name(a) || a.starts_with("firecrawl") { fc_delay = ms; have_fc_delay = true }
+                // Only a group for us sets our pause. Other Firecrawl crawlers are not us:
+                // their pause must not lower the one for * or impose theirs on us.
+                if our_name(a) { fc_delay = ms; have_fc_delay = true }
                 if a == "*" { star_delay = ms }
             }
             after_directive = true
@@ -455,6 +457,9 @@ priv struct Visit {
     error: str = ""
     retry: bool = false
     retry_ms: u64 = 0
+    /// The first reply was a 4xx worth asking again for HTML alone.
+    html_retry: bool = false
+    html_status: u16 = 0
 }
 
 /// The longest pause a single Retry-After may ask for.
@@ -516,10 +521,13 @@ pub fn retry_wait(r: http.ClientResponse) -> Option<u64> needs { std.sys.Clock }
     .Some(secs)
 }
 
-priv fn visit(job: Job, o: CrawlOpts, again: bool) -> Visit needs { Web, std.sys.Clock } {
+priv fn visit_reply(job: Job, o: CrawlOpts, mut r: http.ClientResponse, again: bool, may_ask_html: bool) -> Visit needs { Web, std.sys.Clock } {
     let u = job.url.clone()
-    let r = fetch_page(u, 30_000, false) catch { e => return Visit { error: "$u: ${std.text.show(e)}" } }
-    let status = r.status.to_u64()
+    let pstatus = r.status
+    let status = pstatus.to_u64()
+    if may_ask_html && page_asks_again(pstatus) {
+        return Visit { error: "$u: HTTP $status", html_retry: true, html_status: pstatus }
+    }
     if again && (status == 429 || status == 503) {
         if retry_wait(r) is .Some(wait) {
             return Visit { error: "$u: HTTP $status", retry: true, retry_ms: wait * 1000 }
@@ -546,6 +554,21 @@ priv fn visit(job: Job, o: CrawlOpts, again: bool) -> Visit needs { Web, std.sys
         out.markdown = page.markdown
     }
     Visit { page: .Some(out), links: page.links }
+}
+
+priv fn visit(job: Job, o: CrawlOpts, again: bool) -> Visit needs { Web, std.sys.Clock } {
+    let u = job.url.clone()
+    let r = fetch_page_markdown(u.clone(), 30_000, false) catch { e => return Visit { error: "$u: ${std.text.show(e)}" } }
+    visit_reply(job, o, mut r, again, true)
+}
+
+/// The second reply of a page that refused the markdown-welcome request: HTML alone. If that is
+/// refused too, the first reply's error stands.
+priv fn visit_html(job: Job, o: CrawlOpts, first_status: u16) -> Visit needs { Web, std.sys.Clock } {
+    let u = job.url.clone()
+    let r = fetch_page_html(u.clone(), 30_000, false) catch { _ => return Visit { error: "$u: HTTP ${first_status.to_u64()}" } }
+    if r.status >= 400 { return Visit { error: "$u: HTTP ${first_status.to_u64()}" } }
+    visit_reply(job, o, mut r, false, false)
 }
 
 /// Links worth queueing, in canonical form, and those robots.txt forbids.
@@ -608,6 +631,11 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
                 take_turn(m, s.delay_ns)
                 v = visit(job, s.o, false)
             }
+        }
+        if v.html_retry {
+            // Asking again for HTML alone is another request, so it takes its own pacing turn.
+            take_turn(m, s.delay_ns)
+            v = visit_html(job, s.o, v.html_status)
         }
         let fresh: Vec<str> = []
         if v.links.len() > 0 {

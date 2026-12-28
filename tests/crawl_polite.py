@@ -12,7 +12,7 @@ LOG = []          # (time, path)
 ACTIVE = [0, 0]   # current, max
 LOCK = threading.Lock()
 CFG = {"robots": "User-agent: *\nDisallow: /private\n", "slow": 0.0, "retry_once": set(), "retried": set(),
-       "always_429": set(), "retry_after": "1", "date_retry": set()}
+       "always_429": set(), "retry_after": "1", "date_retry": set(), "sitemap_404": False}
 
 def page(title, links):
     body = "".join(f'<a href="{l}">{l}</a> ' for l in links)
@@ -27,6 +27,7 @@ SITE = {
     "/private/p": page("Private", []),
 }
 SITE["/map/sitemap-only"] = page("Only in the sitemap", [])
+SITE["/forbid-link"] = page("Forbid link", ["/forbid-html"])
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -38,10 +39,16 @@ class H(BaseHTTPRequestHandler):
             time.sleep(CFG["slow"])
             port = self.server.server_address[1]
             if self.path == "/robots.txt": return self.send(200, CFG["robots"].replace("{port}", str(port)), "text/plain")
-            if self.path == "/sitemap.xml": return self.send(200, '<?xml version="1.0"?><urlset>' + "".join(f"<url><loc>http://127.0.0.1:{port}{p}</loc></url>" for p in ["/guide/a", "/map/sitemap-only"]) + "</urlset>", "application/xml")
+            if self.path == "/sitemap.xml":
+                if CFG["sitemap_404"]: return self.send(404, "no", "text/plain")
+                return self.send(200, '<?xml version="1.0"?><urlset>' + "".join(f"<url><loc>http://127.0.0.1:{port}{p}</loc></url>" for p in ["/guide/a", "/map/sitemap-only"]) + "</urlset>", "application/xml")
             if self.path == "/sitemap_index.xml": return self.send(200, f"<sitemapindex><sitemap><loc>http://127.0.0.1:{port}/sub.xml</loc></sitemap></sitemapindex>", "application/xml")
             if self.path == "/sub.xml": return self.send(200, f"<urlset><url><loc>http://127.0.0.1:{port}/sub/page</loc></url></urlset>", "application/xml")
             if self.path == "/sub/page": return self.send(200, page("In sub", []), "text/html")
+            if self.path == "/forbid-html":
+                if "markdown" in (self.headers.get("Accept") or ""):
+                    return self.send(403, "no", "text/plain")
+                return self.send(200, page("Forbidden HTML", []), "text/html")
             if self.path in CFG["always_429"]:
                 self.send_response(429); self.send_header("Retry-After", CFG["retry_after"]); self.send_header("Content-Length", "0"); self.end_headers(); return
             if self.path in CFG["retry_once"] and self.path not in CFG["retried"]:
@@ -108,6 +115,12 @@ CFG["robots"] = "User-agent: *\nCrawl-delay: 0.4\nSitemap: {port_url}/sitemap_in
 r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "3"])
 ts = [t for t, _ in LOG]
 check("Crawl-delay may have decimals, and sitemaps are paced too", "/sitemap_index.xml" in fetched() and "/sub.xml" in fetched() and min(b - a for a, b in zip(ts, ts[1:])) > 0.33, [round(b - a, 2) for a, b in zip(ts, ts[1:])])
+CFG["robots"] = "User-agent: *\nCrawl-delay: 0.5\nDisallow: /private\n\nUser-agent: FirecrawlAgent\nCrawl-delay: 0.05\n"
+CFG["sitemap_404"] = True
+r, el = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--limit", "3"])
+ts = [t for t, pth in LOG if pth != "/robots.txt"]
+check("a Crawl-delay for FirecrawlAgent does not replace the one for *", len(ts) >= 3 and min(b - a for a, b in zip(ts, ts[1:])) >= 0.45 and "500 ms" in r.stderr, ([round(b - a, 2) for a, b in zip(ts, ts[1:])], r.stderr[:200]))
+CFG["sitemap_404"] = False
 CFG["robots"] = "User-agent: *\nDisallow: /private\n"
 
 print("Retry-After")
@@ -135,6 +148,13 @@ r, el = run(["crawl", BASE + "/retry-hub", "--delay", "0", "--entire-domain", "-
 seen_429 = [p for p in fetched() if p.startswith("/r") and p[2:].isdigit()]
 check("the Retry-After budget stops a site that answers 429 to everything", el < 2.5 and len(seen_429) == 6 and r.stdout.count("HTTP 429") == 5, f"el={el:.2f} seen={seen_429} out={r.stdout[:300]}")
 CFG["always_429"] = set()
+
+CFG["sitemap_404"] = True
+r, el = run(["crawl", BASE + "/forbid-link", "--delay", "300", "--entire-domain", "--limit", "2"])
+CFG["sitemap_404"] = False
+seq = [(t, pth) for t, pth in LOG if pth not in ("/robots.txt", "/sitemap.xml")]
+gaps = [b[0] - a[0] for a, b in zip(seq, seq[1:])]
+check("a 4xx retry for HTML takes its own pacing turn", len(seq) == 3 and [p for _, p in seq].count("/forbid-html") == 2 and min(gaps) >= 0.24 and "/forbid-html" in r.stdout and r.returncode == 0, ([(round(t - seq[0][0], 2), p) for t, p in seq], r.stdout[:200], r.stderr[:200]))
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
