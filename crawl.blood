@@ -30,6 +30,11 @@ pub fn canonical(u: str) -> str {
     if h.ends_with("/") && p.path != "/" { h[..(h.len() - 1)].clone() } else { h }
 }
 
+/// One spelling for comparing URLs across runs, manifests and the journal.
+priv fn key_of(u: str) -> str {
+    canonical(wire_url(u))
+}
+
 /// The port of a URL, with the default port of its scheme read as absent, as the URL parser does.
 pub fn url_port(u: str) -> Option<u16> {
     let p = std.url.parse(u) catch { std.Malformed { .. } => return .None }
@@ -663,6 +668,8 @@ priv struct Job {
     hops: u64 = 0
     /// It comes from a sitemap.
     seed: bool = false
+    /// Its zero-based file number, fixed when its wave is scheduled.
+    file_idx: u64 = 0
 }
 
 priv const HOPS_MAX: u64 = 10
@@ -673,7 +680,13 @@ priv struct Frontier {
     jobs: Vec<Job> = []
     sent: u64 = 0
     active: u64 = 0
-    raw: Set<str>
+    /// Index just past the last job of the wave being fetched.
+    wave_end: u64 = 0
+    /// Discovered jobs waiting for the wave of their depth.
+    pending: Vec<Job> = []
+    /// What the workers of the current wave returned, merged in job order.
+    results: Vec<WaveResult> = []
+    /// `visited` holds URLs in canonical form.
     visited: Set<str>
     pages: Vec<CrawlPage> = []
     errors: Vec<str> = []
@@ -682,11 +695,11 @@ priv struct Frontier {
     retry_used_ms: u64 = 0
     /// When the next request may start (monotonic ns).
     next_ns: u64 = 0
-    /// Highest file number already in the journal (or 0 on a fresh crawl).
+    /// Next zero-based file number to give a scheduled job.
     base_no: u64 = 0
-    /// Names given to pages in the journal: a retried page takes its old name.
+    /// Names given to pages in the journal, keyed by canonical URL: a retried page takes its old name.
     names: Map<str, str>
-    /// The highest number of pages from earlier runs, which counts against the limit.
+    /// The number of pages from earlier runs, which counts against the limit.
     base: u64 = 0
     /// A page or the journal could not be written: there is no point in fetching more.
     halted: bool = false
@@ -714,6 +727,16 @@ priv struct Visit {
     /// The first reply was a 4xx worth asking again for HTML alone.
     html_retry: bool = false
     html_status: u16 = 0
+}
+
+/// What one worker leaves for the crawl to merge once its wave has finished.
+priv struct WaveResult {
+    job_i: u64 = 0
+    keep: Vec<str> = []
+    blocked: Vec<str> = []
+    redirect: str = ""
+    hop_ok: bool = false
+    hop_robots: bool = false
 }
 
 /// The longest pause a single Retry-After may ask for.
@@ -843,7 +866,7 @@ priv fn sift(links: Vec<str>, s: Site) -> (Vec<str>, Vec<str>) {
 /// Hands jobs to idle workers while the limit has room, and closes the channel once nothing is
 /// queued or running. A page that failed gives its place back.
 priv fn dispatch(mut f: Frontier, ch: std.sync.Channel<u64>, limit: u64) {
-    while !f.halted && f.sent < f.jobs.len() && f.base + f.pages.len() + f.active < limit {
+    while !f.halted && f.sent < f.wave_end && f.base + f.pages.len() + f.active < limit {
         let _ = ch.try_send(f.sent)
         f.sent += 1
         f.active += 1
@@ -968,6 +991,24 @@ priv fn jnum(v: std.json.Value, key: str) -> u64 {
     std.num.min(x.as_u64() ?? 0, 1_000_000_000)
 }
 
+/// A number a journal record must carry, or `.None` when it is missing or not one.
+priv fn jopt_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let x = v.get(key) catch { _ => return .None }
+    let .Some(n) = x.as_u64() else { return .None }
+    if n > 1_000_000_000 { return .None }
+    .Some(n)
+}
+
+/// Depth and redirect hops must make sense together: only a redirect of the start page puts a
+/// non-start URL at depth 0, and every redirect adds a hop.
+priv fn level_ok(u: str, depth: u64, hops: u64, start: str) -> bool {
+    if hops > HOPS_MAX { return false }
+    let k = key_of(u)
+    if k.len() == 0 { return false }
+    if k != key_of(start) && depth == 0 && hops < 1 { return false }
+    true
+}
+
 priv fn replay_journal(text: str, start: str, fp: str, s: Site) -> Replay {
     let r = Replay { visited: [], done: [], linked: [], names: Map.new() }
     let first = true
@@ -985,46 +1026,49 @@ priv fn replay_journal(text: str, start: str, fp: str, s: Site) -> Replay {
                 r.fatal = "the journal in this directory belongs to a different crawl (another start URL or other rules); use another --out directory"
                 return r
             }
-            if canonical(wire_url(jstr(v, "start"))) != canonical(wire_url(start)) {
+            if key_of(jstr(v, "start")) != key_of(start) {
                 r.fatal = "the journal in this directory belongs to a different crawl (another start URL or other rules); use another --out directory"
                 return r
             }
-            r.visited.insert(canonical(start))
+            r.visited.insert(key_of(start))
             r.jobs.push(Job { url: start.clone() })
             continue
         }
-        let depth = jnum(v, "depth")
         if k == "file" {
             let name = jstr(v, "file")
             let url = jstr(v, "url")
             // The journal may have been edited: only a name and URL a crawl would use.
-            if valid_file_name(url, name) && (job_allowed(url, 0, s, start) || blocked_allowed(url, s, start)) {
-                r.names.insert(url, name.clone())
+            let uk = key_of(url)
+            if valid_file_name(url, name) && uk.len() > 0 && (job_allowed(url, 0, s, start) || blocked_allowed(url, s, start)) {
+                r.names.insert(uk, name.clone())
                 r.max_file = std.num.max(r.max_file, file_number(name))
             }
         } else if k == "seed" {
             r.seeded = true
             for u in jlist(v, "keep") {
-                if !job_allowed(u, 1, s, start) { continue }
-                let c = canonical(u)
+                if !job_allowed(u, 1, s, start) || !level_ok(u, 1, 0, start) { continue }
+                let c = key_of(u)
                 if c.len() > 0 && r.visited.insert(c.clone()) { r.jobs.push(Job { url: c, depth: 1, seed: true }) }
             }
             for u in jlist(v, "blk") {
                 if !blocked_allowed(u, s, start) { continue }
-                let c = canonical(u)
+                let c = key_of(u)
                 if c.len() > 0 && r.visited.insert(c.clone()) { r.blocked.push(c) }
             }
         } else if k == "page" {
             let url = jstr(v, "url")
             let name = jstr(v, "file")
-            if !valid_file_name(url, name) || !job_allowed(url, depth, s, start) { continue }
-            r.done.insert(url.clone())
-            r.visited.insert(canonical(url))
-            r.names.insert(url.clone(), name.clone())
+            let .Some(depth) = jopt_u64(v, "depth") else { continue }
+            let hops = jopt_u64(v, "hops") ?? 0
+            if !valid_file_name(url, name) || !job_allowed(url, depth, s, start) || !level_ok(url, depth, hops, start) { continue }
+            let uk = key_of(url)
+            r.done.insert(uk.clone())
+            r.visited.insert(uk.clone())
+            r.names.insert(uk, name.clone())
             r.max_file = std.num.max(r.max_file, file_number(name))
             r.pages.push(CrawlPage { url: url.clone(), title: jstr(v, "title"), file: name })
             for u in jlist(v, "keep") {
-                let c = canonical(u)
+                let c = key_of(u)
                 if c.len() == 0 { continue }
                 if !blocked_allowed(u, s, start) { continue }
                 let _ = r.linked.insert(c.clone())
@@ -1034,38 +1078,42 @@ priv fn replay_journal(text: str, start: str, fp: str, s: Site) -> Replay {
             }
             for u in jlist(v, "blk") {
                 if !blocked_allowed(u, s, start) { continue }
-                let c = canonical(u)
+                let c = key_of(u)
                 if c.len() > 0 && r.visited.insert(c.clone()) { r.blocked.push(c) }
             }
         } else if k == "hop" {
             let url = jstr(v, "url")
             let to = jstr(v, "to")
             let key = jstr(v, "key")
-            let hops = jnum(v, "hops")
-            if url.len() > 0 && job_allowed(url, depth, s, start) { r.done.insert(url) }
-            if key.len() > 0 && blocked_allowed(key, s, start) { let _ = r.linked.insert(canonical(key)) }
+            let .Some(depth) = jopt_u64(v, "depth") else { continue }
+            let .Some(hops) = jopt_u64(v, "hops") else { continue }
+            if url.len() > 0 && job_allowed(url, depth, s, start) { r.done.insert(key_of(url)) }
+            if key.len() > 0 && blocked_allowed(key, s, start) { let _ = r.linked.insert(key_of(key)) }
             // An empty `to` is a redirect that led nowhere worth going.
-            if to.len() > 0 && job_allowed(to, depth, s, start) {
-                let c = canonical(to)
+            if to.len() > 0 && job_allowed(to, depth, s, start) && level_ok(to, depth, hops, start) {
+                let c = key_of(to)
                 if c.len() > 0 && r.visited.insert(c.clone()) { r.jobs.push(Job { url: to, depth, hops }) }
             }
         } else if k == "hopblk" {
             let url = jstr(v, "url")
             let to = jstr(v, "to")
             let key = jstr(v, "key")
-            if url.len() > 0 && job_allowed(url, depth, s, start) { r.done.insert(url) }
-            if key.len() > 0 && blocked_allowed(key, s, start) { let _ = r.linked.insert(canonical(key)) }
+            let .Some(depth) = jopt_u64(v, "depth") else { continue }
+            if url.len() > 0 && job_allowed(url, depth, s, start) { r.done.insert(key_of(url)) }
+            if key.len() > 0 && blocked_allowed(key, s, start) { let _ = r.linked.insert(key_of(key)) }
             if to.len() > 0 && blocked_allowed(to, s, start) {
-                let c = canonical(to)
+                let c = key_of(to)
                 if c.len() > 0 && r.visited.insert(c.clone()) { r.blocked.push(c) }
             }
         } else if k == "err" {
             // A page that failed is NOT done: keep its job so --resume tries it again.
             let url = jstr(v, "url")
-            if url.len() > 0 && job_allowed(url, depth, s, start) {
-                let c = canonical(url)
-                if c.len() > 0 && !r.done.contains(url) && r.visited.insert(c.clone()) {
-                    r.jobs.push(Job { url, depth, hops: jnum(v, "hops") })
+            let .Some(depth) = jopt_u64(v, "depth") else { continue }
+            let .Some(hops) = jopt_u64(v, "hops") else { continue }
+            if url.len() > 0 && job_allowed(url, depth, s, start) && level_ok(url, depth, hops, start) {
+                let c = key_of(url)
+                if c.len() > 0 && !r.done.contains(c.clone()) && r.visited.insert(c.clone()) {
+                    r.jobs.push(Job { url, depth, hops })
                 }
             }
         }
@@ -1073,7 +1121,6 @@ priv fn replay_journal(text: str, start: str, fp: str, s: Site) -> Replay {
     if first { r.fatal = "the journal in this directory is damaged; use another --out directory" }
     r
 }
-
 /// Waits until the next request to the site may start: at least `delay_ns` after the one before.
 /// A pause that the site asked for meanwhile counts too.
 priv fn take_turn(m: std.sync.Mutex<Frontier>, delay_ns: u64) needs { std.sys.Clock } {
@@ -1142,21 +1189,25 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
         if v.html_retry {
             // Asking again for HTML alone is another request, so it takes its own pacing turn.
             take_turn(m, s.delay_ns)
+            let stopped_html = m.with { mut f =>
+                if f.halted {
+                    f.active -= 1
+                    if f.active == 0 { ch.close() }
+                }
+                f.halted
+            }
+            if stopped_html { continue }
             v = visit_html(job, s.o, v.html_status)
         }
-        let fresh: Vec<str> = []
-        if v.links.len() > 0 {
-            fresh = m.with { mut f =>
-                let out: Vec<str> = []
-                for l in v.links { if f.raw.insert(l.clone()) { out.push(l.clone()) } }
-                out
-            }
-        }
-        let (keep, blocked) = sift(fresh, s)
+        let links: Vec<str> = []
+        let seen_raw: Set<str> = []
+        for l in v.links { if seen_raw.insert(l.clone()) { links.push(l.clone()) } }
+        let (keep, blocked) = sift(links, s)
         if v.redirect.len() > 0 && job.hops >= HOPS_MAX { v = Visit { error: "${job.url}: more than $HOPS_MAX redirects" } }
         let hop_ok = v.redirect.len() > 0 && in_scope(v.redirect, s.host, s.path, s.prefix, s.o.entire_domain)
             // Depth 0 is the start page, wherever it has moved to: the filters are not for it.
             && (job.depth == 0 || url_passes(canonical(v.redirect), s.o.include, s.o.exclude))
+        let hop_robots = hop_ok && robots_allowed(s.robots, filter_target(v.redirect))
         // With an output directory the page is written now, under its deterministic number.
         let write_failed = false
         let written = v.page.clone()
@@ -1164,13 +1215,12 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
             let pg = p0.clone()
             if s.journal.len() > 0 {
                 let name = m.with { mut f =>
-                    let known = f.names.lookup(pg.url.clone()) ?? ""
+                    let key = key_of(pg.url.clone())
+                    let known = f.names.lookup(key.clone()) ?? ""
                     if f.halted { "" } else if known.len() > 0 { known } else {
-                        // The number follows the job's place in the queue, so the same crawl
-                        // gives the same names from one run to the next.
-                        let fresh_name = file_name_for(pg.url.clone(), f.base_no + i)
+                        let fresh_name = file_name_for(pg.url.clone(), job.file_idx)
                         jot(mut f, s, "{\"k\":\"file\",\"url\":${js(pg.url.clone())},\"file\":${js(fresh_name.clone())}}")
-                        if f.halted { "" } else { f.names.insert(pg.url.clone(), fresh_name.clone()); fresh_name.clone() }
+                        if f.halted { "" } else { f.names.insert(key, fresh_name.clone()); fresh_name.clone() }
                     }
                 }
                 if name.len() == 0 {
@@ -1212,38 +1262,100 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
                 if hop_ok {
                     let k = canonical(v.redirect)
                     let key = if k == canonical(job.url) { "redirect ${v.redirect}" } else { k }
-                    if f.visited.insert(key.clone()) {
-                        if robots_allowed(s.robots, filter_target(v.redirect)) {
-                            f.jobs.push(Job { url: v.redirect.clone(), depth: job.depth, hops: job.hops + 1 })
-                            jot(mut f, s, "{\"k\":\"hop\",\"url\":${js(job.url)},\"to\":${js(v.redirect)},\"key\":${js(key)},\"depth\":${job.depth},\"hops\":${job.hops + 1}}")
-                        } else {
-                            f.blocked.push(v.redirect.clone())
-                            jot(mut f, s, "{\"k\":\"hopblk\",\"url\":${js(job.url)},\"to\":${js(v.redirect)},\"key\":${js(key)},\"depth\":${job.depth}}")
-                        }
+                    if hop_robots {
+                        jot(mut f, s, "{\"k\":\"hop\",\"url\":${js(job.url)},\"to\":${js(v.redirect)},\"key\":${js(key)},\"depth\":${job.depth},\"hops\":${job.hops + 1}}")
                     } else {
-                        jot(mut f, s, "{\"k\":\"hop\",\"url\":${js(job.url)},\"to\":\"\",\"key\":\"\",\"depth\":0,\"hops\":0}")
+                        jot(mut f, s, "{\"k\":\"hopblk\",\"url\":${js(job.url)},\"to\":${js(v.redirect)},\"key\":${js(key)},\"depth\":${job.depth},\"hops\":${job.hops + 1}}")
                     }
                 } else {
-                    jot(mut f, s, "{\"k\":\"hop\",\"url\":${js(job.url)},\"to\":\"\",\"key\":\"\",\"depth\":0,\"hops\":0}")
+                    jot(mut f, s, "{\"k\":\"hop\",\"url\":${js(job.url)},\"to\":\"\",\"key\":\"\",\"depth\":${job.depth},\"hops\":${job.hops}}")
                 }
             }
             if written is .Some(p) {
                 let q = p.clone()
                 q.order = i
                 f.pages.push(q)
-                jot(mut f, s, "{\"k\":\"page\",\"url\":${js(job.url)},\"depth\":${job.depth},\"title\":${js(p.title)},\"file\":${js(p.file)},\"keep\":${js_list(keep)},\"blk\":${js_list(blocked)}}")
+                jot(mut f, s, "{\"k\":\"page\",\"url\":${js(job.url)},\"depth\":${job.depth},\"hops\":${job.hops},\"title\":${js(p.title)},\"file\":${js(p.file)},\"keep\":${js_list(keep)},\"blk\":${js_list(blocked)}}")
             }
-            for k in keep { if f.visited.insert(k.clone()) { f.jobs.push(Job { url: k.clone(), depth: job.depth + 1, hops: 0 }) } }
-            for k in blocked { if f.visited.insert(k.clone()) { f.blocked.push(k.clone()) } }
+            f.results.push(WaveResult {
+                job_i: i,
+                keep: keep.clone(),
+                blocked: blocked.clone(),
+                redirect: v.redirect.clone(),
+                hop_ok: hop_ok,
+                hop_robots: hop_robots,
+            })
             if write_failed { f.halted = true }
             dispatch(mut f, ch, s.o.limit)
         }
     }
 }
 
+/// Schedules the shallowest pending depth as the next wave, sorted by canonical URL, so file
+/// numbers and page order do not depend on which worker finishes first.
+priv fn begin_wave(m: std.sync.Mutex<Frontier>, limit: u64) -> bool {
+    m.with { mut f =>
+        if f.halted || f.pending.len() == 0 || f.base + f.pages.len() + f.active >= limit { false } else {
+            let min_d: u64 = 1_000_000_001
+            for j in f.pending { if j.depth < min_d { min_d = j.depth } }
+            let wave: Vec<Job> = []
+            let rest: Vec<Job> = []
+            let pend = f.pending.clone()
+            f.pending = []
+            for j in pend {
+                if j.depth == min_d { wave.push(j.clone()) } else { rest.push(j.clone()) }
+            }
+            wave.sort_unstable_by(|a, b| key_of(a.url.clone()).cmp(key_of(b.url.clone())))
+            for j in wave {
+                let jj = j.clone()
+                jj.file_idx = f.base_no
+                f.base_no += 1
+                f.jobs.push(jj)
+            }
+            for j in rest { f.pending.push(j.clone()) }
+            f.wave_end = f.jobs.len()
+            true
+        }
+    }
+}
+
+/// Merges the wave's results in job order: the same URLs win regardless of which worker finished
+/// a page first. Returns whether another wave should run.
+priv fn finish_wave(m: std.sync.Mutex<Frontier>, limit: u64) -> bool {
+    m.with { mut f =>
+        let rs = f.results.clone()
+        f.results = []
+        rs.sort_unstable_by(|a, b| a.job_i.cmp(b.job_i))
+        for r in rs {
+            let ji = r.job_i
+            let jd = f.jobs[ji].depth
+            let jh = f.jobs[ji].hops
+            let ju = f.jobs[ji].url.clone()
+            if r.redirect.len() > 0 && r.hop_ok {
+                let k = key_of(r.redirect.clone())
+                let key = if k == key_of(ju.clone()) { "redirect ${r.redirect}" } else { k }
+                if f.visited.insert(key) {
+                    if r.hop_robots {
+                        f.pending.push(Job { url: r.redirect.clone(), depth: jd, hops: jh + 1 })
+                    } else {
+                        f.blocked.push(r.redirect.clone())
+                    }
+                }
+            }
+            for k in r.keep {
+                if f.visited.insert(k.clone()) { f.pending.push(Job { url: k.clone(), depth: jd + 1, hops: 0 }) }
+            }
+            for k in r.blocked {
+                if f.visited.insert(k.clone()) { f.blocked.push(k.clone()) }
+            }
+        }
+        !f.halted && f.base + f.pages.len() < limit && f.pending.len() > 0
+    }
+}
+
 /// Crawls from `start` with up to `o.concurrency` workers (and no more than `o.per_domain`). Each
-/// one fetches a page, converts it on its own thread and queues the links it finds. Pages come
-/// back in the order they were queued.
+/// wave fetches one depth in canonical URL order; workers convert pages on their own threads and
+/// the crawl merges their links in that same order. Pages come back in deterministic BFS order.
 pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.HostLookup, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     if o.out.len() == 0 { return crawl_from(start, o, "") }
     let parsed = std.url.parse(start) catch { std.Malformed { .. } => return CrawlOutcome { fatal: "bad url $start" } }
@@ -1288,7 +1400,7 @@ priv fn crawl_from(start: str, o: CrawlOpts, journal: str) -> CrawlOutcome needs
     let delay_ms = std.num.max(o.delay_ms, robots.delay_ms)
     let notice = if delay_ms > o.delay_ms { "robots.txt asks for a $delay_ms ms pause between requests; using it" } else { "" }
     let s = Site { host: host_authority(start), path: seed.path.clone(), prefix: scope_prefix(seed.path), robots, o: o.clone(), delay_ns: delay_ms * 1_000_000, journal: journal.clone() }
-    let f = Frontier { raw: [], visited: [], names: Map.new() }
+    let f = Frontier { visited: [], names: Map.new() }
     let prior = Replay { visited: [], done: [], linked: [], names: Map.new() }
     let resuming = false
     if journal.len() > 0 {
@@ -1318,23 +1430,24 @@ priv fn crawl_from(start: str, o: CrawlOpts, journal: str) -> CrawlOutcome needs
         // The journal is a file anybody may have edited: its addresses pass the same rules again.
         let seeds: u64 = 0
         for j in prior.jobs {
-            if prior.done.contains(j.url) { continue }
-            if !job_allowed(j.url, j.depth, s, start) { continue }
-            if j.seed && !prior.linked.contains(j.url) {
+            let jk = key_of(j.url.clone())
+            if prior.done.contains(jk.clone()) { continue }
+            if !job_allowed(j.url, j.depth, s, start) || !level_ok(j.url, j.depth, j.hops, start) { continue }
+            if j.seed && !prior.linked.contains(jk.clone()) {
                 if seeds >= queued_max {
-                    let _ = f.visited.remove(canonical(j.url))
+                    let _ = f.visited.remove(jk)
                     continue
                 }
                 seeds += 1
             }
-            f.jobs.push(j.clone())
+            f.pending.push(j.clone())
         }
         for b in prior.blocked { f.blocked.push(b.clone()) }
         f.next_ns = std.sys.Clock.now()
     } else {
-        f.visited.insert(canonical(start))
+        f.visited.insert(key_of(start.clone()))
         // The start page is asked about like any other.
-        if robots_allowed(s.robots, filter_target(start)) { f.jobs.push(Job { url: start.clone() }) } else { f.blocked.push(start.clone()) }
+        if robots_allowed(s.robots, filter_target(start)) { f.pending.push(Job { url: start.clone() }) } else { f.blocked.push(start.clone()) }
         // A sitemap seed is one link deep, so depth 0 never follows one.
         let keep: Vec<str> = []
         let blocked: Vec<str> = []
@@ -1358,7 +1471,7 @@ priv fn crawl_from(start: str, o: CrawlOpts, journal: str) -> CrawlOutcome needs
         for k in keep {
             if n >= queued_max { break }
             if f.visited.insert(k.clone()) {
-                f.jobs.push(Job { url: k.clone(), depth: 1 })
+                f.pending.push(Job { url: k.clone(), depth: 1 })
                 n += 1
             }
         }
@@ -1366,17 +1479,21 @@ priv fn crawl_from(start: str, o: CrawlOpts, journal: str) -> CrawlOutcome needs
         // The pages take turns after the sitemaps, not on top of them.
         f.next_ns = std.sys.Clock.now() + delay_ms * 1_000_000
     }
-    let ch: std.sync.Channel<u64> = std.sync.Channel.unbounded()
-    dispatch(mut f, ch, o.limit)
     let m = std.sync.Mutex.new(f)
     let most = if o.per_domain == 0 { 1 } else { o.per_domain }
     let workers_n = std.num.max(1, std.num.min(o.concurrency, most))
-    scope {
-        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..workers_n { workers.push(fork { crawl_worker(m, ch, s) }) }
-        for w in move workers { std.tasks.Task.join_ok(move w) }
+    loop {
+        if !begin_wave(m, o.limit) { break }
+        let ch: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+        m.with { mut f => dispatch(mut f, ch, o.limit) }
+        scope {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..workers_n { workers.push(fork { crawl_worker(m, ch, s) }) }
+            for w in move workers { std.tasks.Task.join_ok(move w) }
+        }
+        ch.release()
+        if !finish_wave(m, o.limit) { break }
     }
-    ch.release()
     let done = std.sync.Mutex.into_inner(move m)
     done.pages.sort_unstable_by(|a, b| a.order.cmp(b.order))
     let all: Vec<CrawlPage> = []

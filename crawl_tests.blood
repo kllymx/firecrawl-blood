@@ -147,6 +147,8 @@ test "map default fetches the start page despite Disallow /; --respect-robots bl
         let respect = map_site("https://e.com/", 10, "", MapOpts { respect_robots: true })
         assert respect.len() == 0
     }
+}
+
 test "page file names are safe and checked against their URL" {
     let n = file_name_for("https://e.com/a/b?x=1", 0)
     assert n == "0001-e.com_a_b_x_1.md"

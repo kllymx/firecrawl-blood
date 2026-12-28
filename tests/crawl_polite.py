@@ -343,6 +343,44 @@ run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--
 run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "5", "--out", outb])
 check("file numbering is deterministic across executions", md_files(outa) == md_files(outb), (md_files(outa), md_files(outb)))
 
+def file_urls(d):
+    out = {}
+    for f in md_files(d):
+        lines = open(os.path.join(d, f), encoding="utf-8", errors="replace").read().splitlines()
+        if len(lines) > 1 and lines[1].startswith("url: "): out[json.loads(lines[1][5:])] = f
+    return out
+
+# concurrent crawls at depth 2+ give the same URL -> file mapping every time
+maps = []
+for _ in range(6):
+    dc = tdir()
+    run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "20", "--concurrency", "8", "--per-domain", "8", "--out", dc])
+    maps.append(file_urls(dc))
+check("concurrent crawl at depth 2+ maps each URL to the same file every run", len(maps[0]) == 8 and any(u.endswith("/guide/a1") for u in maps[0]) and all(x == maps[0] for x in maps), [sorted(x.items()) for x in maps[:2]])
+
+# --resume recognizes a canonically equivalent start URL (with and without the final /)
+for first, second in ((BASE, BASE + "/"), (BASE + "/", BASE)):
+    ds = tdir()
+    r1, _ = run(["crawl", first, "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "3", "--out", ds])
+    files1 = md_files(ds)
+    r2, _ = run(["crawl", second, "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "5", "--out", ds, "--resume"])
+    recs = journal_records(ds)
+    roots = [x for x in recs if x.get("k") == "page" and x.get("url") in (BASE, BASE + "/")]
+    check("--resume does not refetch the start page for a canonically equal URL", r2.returncode == 0 and len(roots) == 1 and "/" not in pages_only() and len(md_files(ds)) == 5 and all(f in md_files(ds) for f in files1), (first, second, r2.returncode, LOG, page_urls := [x.get("url") for x in recs if x.get("k") == "page"], r2.stderr[:200]))
+
+# a tampered err record cannot smuggle a deeper URL past --max-depth 0
+outt = tdir()
+run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "1", "--max-depth", "0", "--out", outt])
+jpt = os.path.join(outt, ".fcb-crawl.jsonl")
+with open(jpt, "a") as f:
+    f.write(json.dumps({"k": "err", "url": BASE + "/deep/page", "msg": "x"}) + "\n")
+    f.write(json.dumps({"k": "err", "url": BASE + "/deep/page2", "depth": 0, "hops": 0, "msg": "x"}) + "\n")
+    f.write(json.dumps({"k": "err", "url": BASE + "/deep/page3", "depth": "x", "hops": 1, "msg": "x"}) + "\n")
+    f.write(json.dumps({"k": "err", "url": BASE + "/deep/page5", "depth": 0, "msg": "x"}) + "\n")
+LOG.clear()
+r, _ = run(["crawl", BASE + "/", "--delay", "0", "--entire-domain", "--no-sitemap", "--limit", "5", "--max-depth", "0", "--out", outt, "--resume"])
+check("tampered err records need a valid depth (and hops when at depth 0)", r.returncode == 0 and not any("/deep/" in p for p in LOG), (r.returncode, LOG, r.stderr[:200]))
+
 # failed page is not marked done, and resume retries it and follows its links
 outf = tdir()
 CFG["fail_flaky"] = True
