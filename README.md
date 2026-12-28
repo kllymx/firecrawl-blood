@@ -36,7 +36,7 @@ The Scrape API hit **10,993 pages/s** on saved pages served from memory with 64 
 
 ![Scrape API on saved pages: Blood 10,993 pages per second, Rust Local 980. Live docs crawl: Blood 5.1 seconds, Rust Local 5.9.](media/benchmarks.png)
 
-This compares two implementations, not two languages. `fcb` has a simpler HTML cleaner and returns less metadata. It doesn't render JavaScript, parse PDFs locally or support search. [Full results, tradeoffs and scripts](BENCHMARKS.md).
+This compares two implementations, not two languages. `fcb` has a simpler HTML cleaner and returns less metadata. It renders JavaScript only with `--js` (a local Chromium, off by default), and doesn't parse PDFs locally or support search. [Full results, tradeoffs and scripts](BENCHMARKS.md).
 
 ## Install
 
@@ -90,6 +90,7 @@ There is no Windows or Intel Mac download. fcb does [build and run on Windows](G
 ```sh
 export FIRECRAWL_CLOUD=off
 ./fcb scrape https://example.com --markdown
+./fcb scrape https://quotes.toscrape.com/js/ --js --markdown
 ./fcb crawl https://docs.firecrawl.dev --limit 10 --out docs
 ./fcb map https://docs.firecrawl.dev --limit 10
 ./fcb serve --port 3002

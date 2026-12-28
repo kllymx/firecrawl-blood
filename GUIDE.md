@@ -57,11 +57,39 @@ fcb doesn't send these to the cloud: a private, loopback or link-local address, 
 - A sitemap on another site, such as a CDN, is read only over https and never from a private address, whoever names it: robots.txt, a redirect or a sitemap index. The pages it lists are crawled only if they are on the site you asked for.
 - **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA.
 
+## JavaScript
+
+```sh
+./fcb scrape https://quotes.toscrape.com/js/ --js --markdown
+./fcb crawl https://example.com --js --wait-for 1000 --out pages
+./fcb serve --js        # then {"url": ..., "js": true} or {"url": ..., "waitFor": 1000}
+```
+
+Off unless you ask. `--js` loads each page in a local Chromium (Chrome will do) and converts the document as it stands once the page has loaded and gone quiet; `--wait-for MS` waits that much longer after load, and turns `--js` on by itself. `--browser PATH` or `FCB_CHROMIUM` names the browser, else the usual places are tried; fcb does not download one.
+
+**Chromium gets no network.** It stops at every request, and fcb makes it with its own client (TLS, `--ca-file` when present, limits and all) and hands the answer back. So the network rules are the ones above, checked on the address that is dialled, with no second resolver to disagree with. A page can only ask for public addresses, on the command line too; the exception is a start URL that itself names a private address or `localhost`, and then only for that origin and only for as long as the page stays on it: once a navigation to another origin succeeds the old origin is closed for good, and a move that fails or is called off gives the old page its own origin back. Links, redirects and other pages never open another private address. WebSocket, WebRTC, WebTransport, service workers, event streams, other frames, pictures, fonts and media do not load; text inside a shadow DOM is left out. Stylesheets are answered locally as empty CSS and do not count against the page's 400-request limit. Scripts may GET, HEAD, POST and OPTIONS; PUT, PATCH and DELETE are refused. `fetch` and form bodies (sent as `postDataEntries`) are forwarded. A page that keeps reloading itself is read as it stands after ten documents.
+
+**When a page is read.** After load (and `--wait-for`) fcb waits until no request has been in flight for 1.5 s, measured from the last network activity; chained fetches and timers shortly after load are given time, up to 9 s past load (and `--wait-for`) for a request still under way or a page that never rests. `--timeout` plus `--wait-for` (60 s at most) remains the overall ceiling. In `crawl`, a script that moves the page before it has loaded counts as a redirect; after load, a move to another normal page is followed as a `302` redirect so `crawl --js` visits it, while a move to a download, `204`, `205` or a failed navigation keeps the loaded page as it was (if the page used `history.pushState`, links and metadata use its final URL). In `crawl`, robots.txt and the crawler's page rules govern pages, not what their scripts ask for.
+
+**Limits and warnings.** Each page gets its own browser and an empty profile in a 0700 directory, removed afterwards, also when fcb is killed. Per page: 400 requests that are really made (refused pictures, media, fonts, pings, prefetch, manifests, event streams, other frames and non-http(s) URLs do not use the quota; locally answered stylesheets do not either), 64 MiB of answer bytes, and 32 MiB per script or other subresource (larger ones are left out), 1.5 GiB of private memory on Linux (`FCB_JS_MAX_MEMORY_MB` lowers it; the memory limit is not measured on macOS), and two browsers at once; `serve` turns renders away when ten are running or waiting. When a resource is left out for size, the page's request/byte limit or a timeout, fcb prints a `warning:` line on stderr and puts a `warnings` array in the JSON response (`data.warnings` in `scrape`/`serve`, or in the error envelope); this is separate from `blocked`, which is only for a bot check or refusal. `python3 tests/js_render.py ./fcb [--browser PATH]` runs on loopback.
+
+**The sandbox stays on.** fcb never passes `--no-sandbox`. Ubuntu 23.10 and newer keep it from working for browsers without an AppArmor profile, and fcb then says so. Distribution packages of Chrome bring one; for another build, save this as `/etc/apparmor.d/fcb-chromium` with the right path and load it with `sudo apparmor_parser -r /etc/apparmor.d/fcb-chromium`:
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+profile fcb-chromium /path/to/chrome flags=(unconfined) {
+  userns,
+}
+```
+
+A systemd *user* service with `PrivateTmp`, `ProtectHome` or `ProtectSystem` cannot run it on those systems either: they put the service in a namespace where AppArmor denies the sandbox.
+
 ## Limits
 
 - **TLS 1.3 only.** TLS 1.2-only sites fail locally. Cloud fallback may help for `scrape` and `serve`.
 - **Strict HTTP/1.1 parser.** Some servers' replies are rejected as malformed (`bad reply at byte N`). No HTTP/2 client.
-- **No JavaScript rendering, PDFs or Office files locally.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
+- **JavaScript runs only with `--js`** (see [JavaScript](#javascript)). Without it, a JavaScript-heavy page may return incomplete Markdown without triggering a retry. PDFs and Office files are still not read locally.
 - **Charsets come from what the page declares:** a byte-order mark, the `Content-Type` header, or a `<meta>` tag near the top, as in browsers. A page that declares nothing is read as UTF-8, with no guessing. `fcb file` reads UTF-8 only.
 - **The HTML-to-markdown converter is a streaming tag scanner, not a WHATWG tree builder.** That is a large part of why it is fast. It keeps a little more boilerplate than Local on some sites, decodes only the most common named entities, so a letter written as `&eacute;` comes through as written, and slows down on absurd nesting (20,000 nested lists took 0.9 s).
 - **Pre-alpha everything.** Blood changes weekly, has no package registry, and its TLS has had no audit.
@@ -79,7 +107,7 @@ sh install.sh --version 0.0.24          # about 240 MB in ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood pkg fetch     # the http package, pinned to v0.0.24 in package.lock
-blood test          # ok ... passed=43 failed=0
+blood test          # ok ... passed=52 failed=0
 blood build         # writes ./fcb (optimized; about 6 s on an M5 Max, 22 s on a 4-core VM)
 ```
 
@@ -110,7 +138,9 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 | `html.blood` | HTML to markdown, main-content rules, metadata |
 | `crawl.blood` | robots.txt, sitemaps, `map`, the crawl worker pool |
 | `serve.blood` | `/v2/scrape` server |
+| `browser.blood` | `--js`: Chromium over a DevTools pipe, with fcb as its only way out |
 | `tests/*_hostile.py` | sites, addresses and callers that misbehave, on loopback: `python3 tests/crawl_hostile.py ./fcb` |
+| `tests/js_render.py` | `--js` against loopback pages (`--browser PATH` to name Chromium) |
 | `roots.blood` | Mozilla's CA certificates, generated by `tools/mkroots.py` |
 | `suffixes.blood` | the Public Suffix List and its lookup, generated by `tools/mksuffixes.py` |
 | `charset_tables.blood` | The WHATWG charset tables, generated by `tools/mkcharsets.py` |
