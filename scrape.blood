@@ -25,6 +25,8 @@ pub struct Scraped {
     pub url: str = ""
     pub source: str = ""
     pub warning: str = ""
+    pub warnings: Vec<str> = []
+    pub blocked: bool = false
     pub code: str = ""
     pub error: str = ""
 }
@@ -47,7 +49,7 @@ pub fn looks_blocked(status: u64, md: str) -> bool {
     status == 401 || status == 403 || status == 407 || status == 429 || status == 503 || looks_like_bot_check(md)
 }
 
-priv fn is_text_type(ctype: str) -> bool {
+pub fn is_text_type(ctype: str) -> bool {
     let l = std.text.lower(ctype)
     l.len() == 0 || l.contains("html") || l.contains("text/") || l.contains("xml")
 }
@@ -58,21 +60,44 @@ pub fn page_of(body: str, ctype: str, url: str, main_only: bool, want_links: boo
     convert(body, url, main_only, want_links)
 }
 
-/// Scrapes `url` here, and through Firecrawl cloud when this machine was refused and `cloud` is on.
-pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -> Scraped needs { Web, http.HostLookup } {
-    let local_err = ""
-    let r = fetch_page(url, timeout_ms, true) catch {
-        e => {
-            local_err = std.text.show(e)
-            http.ClientResponse { status: 0 }
-        }
+/// What asking for a page gave: a response, or why there is none.
+pub struct Got {
+    pub response: http.ClientResponse
+    pub error: str = ""
+    /// The local browser failed, which says nothing about the site.
+    pub no_browser: bool = false
+    pub warnings: Vec<str> = []
+}
+
+/// Gets `url`, in a browser when `js` is on. `follow: false` hands a redirect back.
+pub fn get_page(url: str, timeout_ms: u64, js: JsOpts, follow: bool) -> Got needs { Web, Browser } {
+    let none = http.ClientResponse { status: 0 }
+    if js.on {
+        let r = Browser.render(url, timeout_ms, js, follow) catch { JsError { detail, browser } => return Got { response: none, error: detail, no_browser: browser } }
+        return Got { response: r.response, warnings: r.warnings }
     }
+    let r = fetch_page(url, timeout_ms, follow) catch { e => return Got { response: none, error: std.text.show(e) } }
+    Got { response: r }
+}
+
+/// Scrapes `url` here (in a browser when `js` is on), and through Firecrawl cloud when this machine was refused and `cloud` is on.
+pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg, js: JsOpts) -> Scraped needs { Web, http.HostLookup, Browser } {
+    scrape_got(url, get_page(url, timeout_ms, JsOpts { on: js.on, wait_ms: js.wait_ms, named: url.clone() }, true), main_only, cloud)
+}
+
+/// The rest of a scrape, for a page already asked for.
+pub fn scrape_got(url: str, got: Got, main_only: bool, cloud: CloudCfg) -> Scraped needs { Web, http.HostLookup } {
+    let local_err = got.error.clone()
+    let no_browser = got.no_browser
+    let warnings = got.warnings.clone()
+    let r = got.response.clone()
     let ctype = r.header("Content-Type") ?? ""
     let body = ""
     if local_err.len() == 0 && is_text_type(ctype) {
-        if body_text(mut r) is .Some(text) { body = text } else { local_err = "the compressed body is damaged or too large" }
+        let rr = r.clone()
+        if body_text(mut rr) is .Some(text) { body = text } else { local_err = "the compressed body is damaged or too large" }
     }
-    let refused = local_err.contains("not allowed") || local_err.contains("bad url")
+    let refused = no_browser || local_err.contains("not allowed") || local_err.contains("bad url")
     let blocked = local_err.len() > 0 && !refused
     let doc = Scraped {}
     let status = r.status.to_u64()
@@ -99,6 +124,8 @@ pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -
                 title: page.title.clone(),
                 url: final_url.clone(),
                 source: "local",
+                warnings: warnings.clone(),
+                blocked: blocked,
             }
         } else {
             local_err = "$ctype is not parsed on this machine (Firecrawl Local parses PDFs and Office files; fcb hands them to Firecrawl cloud, unless the address is private)"
@@ -127,10 +154,17 @@ pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -
             if cloud_err.len() > 0 { w = "$w Firecrawl cloud did not fetch it either. $cloud_err" }
             else if !cloud.on && !private { w = "$w Firecrawl cloud can fetch pages like this when FIRECRAWL_CLOUD is auto." }
             doc.warning = w
+            doc.blocked = true
         }
         return doc
     }
     let msg = local_err
     if cloud_err.len() > 0 { msg = "$msg; Firecrawl cloud did not fetch it either: $cloud_err" }
-    Scraped { code: "FETCH_FAILED", error: msg, url: url.clone() }
+    Scraped { code: "FETCH_FAILED", error: msg, url: url.clone(), warnings: warnings.clone() }
+}
+
+/// Writes a scrape's warnings to standard error, one line each.
+pub fn print_warning_lines(warning: str, warnings: Vec<str>) needs { std.sys.Stdio } {
+    if warning.len() > 0 { std.sys.Stdio.eprintln("warning: $warning") }
+    for i in 0..warnings.len() { std.sys.Stdio.eprintln("warning: ${warnings[i]}") }
 }

@@ -5,11 +5,18 @@ priv const HELP: str = "fcb ${VERSION}: Firecrawl Local's scrape, crawl and map,
 
 usage:
   fcb scrape <url>... [--markdown] [--full-page] [--timeout MS] [--public-only]
+                  [--js] [--wait-for MS] [--browser PATH]
   fcb crawl <url> [--limit N] [--max-depth N] [--entire-domain] [--concurrency N]
                   [--out DIR] [--ignore-robots] [--full-page] [--public-only]
+                  [--js] [--wait-for MS] [--browser PATH]
   fcb map <url> [--limit N] [--search TEXT] [--public-only]
-  fcb serve [--port 3002] [--allow-private] [--allowed-host NAME]...
+  fcb serve [--port 3002] [--allow-private] [--allowed-host NAME]... [--js]
                   POST /v2/scrape on 127.0.0.1
+
+JavaScript (off by default; scrape, crawl, serve): --js loads each page in a local
+Chromium with its sandbox on, --wait-for MS waits longer after it loads (and turns
+--js on), --browser PATH (or FCB_CHROMIUM) picks the browser. With serve, --js
+allows {\"js\": true} and {\"waitFor\": MS}.
 
 Pages this machine cannot get (TLS 1.2-only sites, bot checks, PDFs) are retried
 through Firecrawl cloud, as Firecrawl Local does. FIRECRAWL_CLOUD=off turns that off;
@@ -31,6 +38,9 @@ priv struct Args {
     concurrency: u64 = 8
     out: str = ""
     ignore_robots: bool = false
+    js: bool = false
+    wait_ms: u64 = 0
+    browser: str = ""
     search: str = ""
     repeat: u64 = 1
     port: u16 = 3002
@@ -76,6 +86,9 @@ priv fn parse_args(argv: Vec<str>) -> Args {
         else if x == "--entire-domain" { a.entire_domain = true }
         else if x == "--ignore-robots" { a.ignore_robots = true }
         else if x == "--json" { }
+        else if x == "--js" { a.js = true }
+        else if x == "--wait-for" && has_next { a.js = true; a.wait_ms = num_flag(mut a, x, next, JS_MAX_WAIT_MS); i += 1 }
+        else if x == "--browser" && has_next { a.browser = next.clone(); i += 1 }
         else if (x == "--timeout") && has_next { a.timeout_ms = num_flag(mut a, x, next, MS_MAX); i += 1 }
         else if (x == "--limit" || x == "-l") && has_next { a.limit = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
         else if x == "--max-depth" && has_next { a.max_depth = num_flag(mut a, x, next, COUNT_MAX); i += 1 }
@@ -100,11 +113,22 @@ priv fn say(s: str) needs { std.sys.Stdio } {
 pub fn envelope(s: Scraped) -> str {
     if s.ok {
         let out = "{\"success\":true,\"data\":"
-        if s.warning.len() > 0 {
+        if s.blocked || s.warning.len() > 0 || s.warnings.len() > 0 {
             let d = s.data_json.trim()
             out.push(d[..(d.len() - 1)])
-            out.push(",\"blocked\":true,\"warning\":")
-            out.push(std.json.encode(s.warning))
+            if s.blocked { out.push(",\"blocked\":true") }
+            if s.warning.len() > 0 {
+                out.push(",\"warning\":")
+                out.push(std.json.encode(s.warning))
+            }
+            if s.warnings.len() > 0 {
+                out.push(",\"warnings\":[")
+                for k in 0..s.warnings.len() {
+                    if k > 0 { out.push(",") }
+                    out.push(std.json.encode(s.warnings[k]))
+                }
+                out.push("]")
+            }
             out.push("}")
         } else {
             out.push(s.data_json)
@@ -118,19 +142,29 @@ pub fn envelope(s: Scraped) -> str {
     out.push(std.json.encode(s.code))
     out.push(",\"error\":")
     out.push(std.json.encode(s.error))
+    if s.warnings.len() > 0 {
+        out.push(",\"warnings\":[")
+        for k in 0..s.warnings.len() {
+            if k > 0 { out.push(",") }
+            out.push(std.json.encode(s.warnings[k]))
+        }
+        out.push("]")
+    }
     out.push("}")
     out
 }
 
-priv fn cmd_scrape(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Env } {
+priv fn js_of(a: Args) -> JsOpts { JsOpts { on: a.js, wait_ms: a.wait_ms } }
+
+priv fn cmd_scrape(a: Args) -> u8 needs { Web, http.HostLookup, Browser, std.sys.Stdio, std.sys.Env } {
     let cloud = cloud_cfg()
     let failed = false
     let parts: Vec<str> = []
     for u in a.targets {
-        let s = scrape_url(u, !a.full, a.timeout_ms, cloud)
+        let s = scrape_url(u, !a.full, a.timeout_ms, cloud, js_of(a))
         if !s.ok { failed = true }
+        print_warning_lines(s.warning.clone(), s.warnings.clone())
         if a.markdown {
-            if s.warning.len() > 0 { std.sys.Stdio.eprintln("warning: ${s.warning}") }
             if s.ok { say(s.markdown); say("\n\n") } else { std.sys.Stdio.eprintln(s.error) }
         } else {
             parts.push(envelope(s))
@@ -162,7 +196,7 @@ priv fn cmd_map(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio } {
     0
 }
 
-priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, Browser, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let o = CrawlOpts {
         limit: if a.limit == 0 { 100 } else { a.limit },
         max_depth: a.max_depth,
@@ -171,9 +205,11 @@ priv fn cmd_crawl(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, st
         ignore_robots: a.ignore_robots,
         main_only: !a.full,
         want_json: a.out.len() == 0,
+        js: js_of(a),
     }
     let t0 = std.sys.Clock.now()
     let res = crawl_site(a.targets[0], o)
+    print_warning_lines("", res.warnings.clone())
     let ms = (std.sys.Clock.now() - t0) / 1_000_000
     let cs = (ms % 1000) / 10
     let secs = if cs < 10 { "${ms / 1000}.0$cs" } else { "${ms / 1000}.$cs" }
@@ -225,7 +261,7 @@ priv fn cmd_file(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, Browser, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     if a.cmd == "--version" || a.cmd == "version" { say("fcb ${VERSION}\n"); return 0 }
     if a.cmd.len() == 0 || a.cmd == "help" || a.cmd == "--help" || a.cmd == "-h" { say(HELP); return 0 }
     if a.bad.len() > 0 { std.sys.Stdio.eprintln(a.bad); say(HELP); return 2 }
@@ -240,20 +276,50 @@ priv fn run(a: Args) -> u8 needs { Web, http.HostLookup, std.sys.Stdio, std.sys.
     2
 }
 
+/// Everything below the network policy, with or without the browser.
+priv fn with_browser(a: Args, browser: BrowserSetup) -> u8 needs { Web, PublicWeb, http.HostLookup, std.sys.Host, std.tasks.Tasks } {
+    let places = if a.cmd == "serve" { JS_PLACES_SERVE } else { JS_PLACES }
+    if a.js { provide { Chromium(browser, places) } { run(a) } } else { provide { NoBrowser } { run(a) } }
+}
+
+priv fn client_config(allow_private: bool) -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(allow_private)
+        .with_max_idle_per_host(64)
+}
+
 /// As in Local, private networks are open to the command line unless --public-only and closed to
 /// `serve` callers unless --allow-private; link-local and metadata addresses never open.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let argv = std.os.args()
         let a = parse_args(argv)
-        let cfg = http.ClientReactorConfig.default()
-            .with_allow_http(true)
-            .with_allow_private_ips(if a.cmd == "serve" { a.allow_private } else { !a.public_only })
-            .with_max_idle_per_host(64)
+        let allow_private = if a.cmd == "serve" { a.allow_private } else { !a.public_only }
+        let cfg = client_config(allow_private)
         let keychain = (std.sys.Env.var("FCB_KEYCHAIN") ?? "") == "1"
         provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, http.Client.Reactor(cfg), Direct } {
-            if keychain || !(std.os.target() is .MacOs) { return run(a) }
-            provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter } { run(a) }
+            let browser = browser_setup(a.browser)
+            if !a.js {
+                provide { NoPublicWeb } {
+                    if keychain || !(std.os.target() is .MacOs) { return with_browser(a, browser) }
+                    provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter } { with_browser(a, browser) }
+                }
+            }
+            if browser.exe.len() == 0 { std.sys.Stdio.eprintln(browser.problem); return 2 }
+            // A second client, for what pages ask for: it never reaches a private address.
+            provide { http.Client.Reactor(client_config(false)), Direct, PublicOnly } {
+                if keychain || !(std.os.target() is .MacOs) {
+                    provide { http.Client.Reactor(cfg), Direct } { return with_browser(a, browser) }
+                }
+                // macOS: the command's own client starts from the built-in list and falls back to
+                // the system's Keychain roots. `PublicWeb` stays the public-only client above.
+                provide { http.Client.Reactor(cfg), Direct } {
+                    provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter } {
+                        with_browser(a, browser)
+                    }
+                }
+            }
         }
     }
 }

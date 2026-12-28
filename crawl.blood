@@ -342,6 +342,9 @@ pub struct CrawlOpts {
     pub main_only: bool = true
     /// Fill `CrawlPage.json` (the API document) instead of `CrawlPage.markdown`.
     pub want_json: bool = false
+    /// Load each page in a browser (see browser.blood). When crawl-resume/journal arrives, its
+    /// fingerprint must include `js.wait_ms` too, not only whether `js.on` is set.
+    pub js: JsOpts = JsOpts {}
 }
 
 pub struct CrawlPage {
@@ -356,6 +359,14 @@ pub struct CrawlOutcome {
     pub pages: Vec<CrawlPage> = []
     pub errors: Vec<str> = []
     pub robots_blocked: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+/// The options of a crawl whose private start origin is open only where `start` is.
+priv fn named_opts(o: CrawlOpts, start: str) -> CrawlOpts {
+    let mine = o.clone()
+    mine.js.named = start.clone()
+    mine
 }
 
 priv fn in_scope(u: str, seed_host: str, seed_path: str, prefix: str, entire: bool) -> bool {
@@ -388,6 +399,7 @@ priv struct Frontier {
     pages: Vec<CrawlPage> = []
     errors: Vec<str> = []
     blocked: Vec<str> = []
+    warnings: Vec<str> = []
 }
 
 /// What does not change during a crawl.
@@ -405,11 +417,14 @@ priv struct Visit {
     links: Vec<str> = []
     redirect: str = ""
     error: str = ""
+    warnings: Vec<str> = []
 }
 
-priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web } {
+priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web, Browser } {
     let u = job.url.clone()
-    let r = fetch_page(u, 30_000, false) catch { e => return Visit { error: "$u: ${std.text.show(e)}" } }
+    let g = get_page(u, 30_000, o.js.clone(), false)
+    if g.error.len() > 0 { return Visit { error: "$u: ${g.error}" } }
+    let r = g.response.clone()
     let status = r.status.to_u64()
     if status >= 300 && status < 400 {
         let next = std.url.resolve(u, r.header("Location") ?? "") catch { std.Malformed { .. } => return Visit { error: "$u: bad redirect" } }
@@ -419,19 +434,22 @@ priv fn visit(job: Job, o: CrawlOpts) -> Visit needs { Web } {
     let ctype = r.header("Content-Type") ?? ""
     let lc = std.text.lower(ctype)
     if !(lc.len() == 0 || lc.contains("html") || lc.contains("text/")) { return Visit { error: "$u: $ctype skipped" } }
+    // A script may have moved the page (history.pushState): links and metadata belong to
+    // where it ended up, as in scrape_got.
+    let final_url = if r.url.starts_with("http://") || r.url.starts_with("https://") { r.url.clone() } else { u.clone() }
     let .Some(body) = body_text(mut r) else { return Visit { error: "$u: the compressed body is damaged or too large" } }
-    let page = page_of(body, lc, u, o.main_only, job.depth < o.max_depth)
-    let out = CrawlPage { url: u.clone(), title: page.title.clone() }
+    let page = page_of(body, lc, final_url, o.main_only, job.depth < o.max_depth)
+    let out = CrawlPage { url: final_url.clone(), title: page.title.clone() }
     if o.want_json {
         let d = Doc {
             markdown: page.markdown,
-            metadata: Meta { title: page.title, description: page.description, sourceURL: u.clone(), url: u.clone(), statusCode: status, contentType: ctype },
+            metadata: Meta { title: page.title, description: page.description, sourceURL: u.clone(), url: final_url.clone(), statusCode: status, contentType: ctype },
         }
         out.json = std.json.encode(d)
     } else {
         out.markdown = page.markdown
     }
-    Visit { page: .Some(out), links: page.links }
+    Visit { page: .Some(out), links: page.links, warnings: g.warnings.clone() }
 }
 
 /// Links worth queueing, in canonical form, and those robots.txt forbids.
@@ -459,7 +477,7 @@ priv fn dispatch(mut f: Frontier, ch: std.sync.Channel<u64>, limit: u64) {
     if f.active == 0 { ch.close() }
 }
 
-priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web } {
+priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: Site) needs { Web, Browser } {
     loop {
         let i = ch.recv() catch { std.sync.ChannelClosed { .. } => break }
         let job = m.with { mut f => f.jobs[i].clone() }
@@ -490,6 +508,7 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
                 q.order = i
                 f.pages.push(q)
             }
+            for w in v.warnings { f.warnings.push("${job.url}: $w") }
             for k in keep { if f.visited.insert(k.clone()) { f.jobs.push(Job { url: k.clone(), depth: job.depth + 1 }) } }
             for k in blocked { if f.visited.insert(k.clone()) { f.blocked.push(k.clone()) } }
             dispatch(mut f, ch, s.o.limit)
@@ -499,7 +518,8 @@ priv fn crawl_worker(m: std.sync.Mutex<Frontier>, ch: std.sync.Channel<u64>, s: 
 
 /// Crawls from `start` with `o.concurrency` workers. Each one fetches a page, converts it on its
 /// own thread and queues the links it finds. Pages come back in the order they were queued.
-pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.HostLookup, std.tasks.Tasks } {
+pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.HostLookup, std.tasks.Tasks, Browser } {
+    let o = named_opts(o, start)
     let seed = std.url.parse(start) catch { std.Malformed { .. } => return CrawlOutcome { errors: ["bad url $start"] } }
     let origin = seed.origin()
     let robots = if o.ignore_robots { Robots {} } else { load_robots(origin) }
@@ -523,7 +543,7 @@ pub fn crawl_site(start: str, o: CrawlOpts) -> CrawlOutcome needs { Web, http.Ho
     ch.release()
     let done = std.sync.Mutex.into_inner(move m)
     done.pages.sort_unstable_by(|a, b| a.order.cmp(b.order))
-    CrawlOutcome { pages: done.pages, errors: done.errors, robots_blocked: done.blocked }
+    CrawlOutcome { pages: done.pages, errors: done.errors, robots_blocked: done.blocked, warnings: done.warnings }
 }
 
 /// Local's file name: a 4-digit index and the URL with unsafe characters as underscores.
