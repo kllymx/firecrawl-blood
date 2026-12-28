@@ -306,9 +306,11 @@ pub fn main() -> u8 {
         provide { std.tasks.PoolTasks, http.DnsLookup, Guarded, http.Client.Reactor(cfg), Direct } {
             let browser = browser_setup(a.browser)
             if !a.js {
-                provide { NoPublicWeb } {
-                    if keychain || !(std.os.target() is .MacOs) { return with_browser(a, browser) }
-                    provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter } { with_browser(a, browser) }
+                if keychain || !(std.os.target() is .MacOs) {
+                    return provide { NoPublicWeb } { with_browser(a, browser) }
+                }
+                return provide { NoPublicWeb } {
+                    provide { BuiltInRoots, http.Client.Reactor(cfg), OrOuter } { return with_browser(a, browser) }
                 }
             }
             if browser.exe.len() == 0 { std.sys.Stdio.eprintln(browser.problem); return 2 }
