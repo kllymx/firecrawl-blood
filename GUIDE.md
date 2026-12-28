@@ -55,7 +55,7 @@ fcb doesn't send these to the cloud: a private, loopback or link-local address, 
 - On the command line, `scrape`, `crawl` and `map` can reach your LAN, as Local's do. `--public-only` turns that off.
 - **Markdown from a page is still untrusted.** The links fcb writes lead only to `http`, `https`, `mailto` and `tel` addresses, its images only to `http` and `https`, and neither an address nor brackets in a link's text can end the link early. The rest is the page's own words, as in Local: text that is itself Markdown or HTML comes through as written, and so do pages served as plain text or Markdown. Sanitize it before you render it.
 - A sitemap on another site, such as a CDN, is read only over https and never from a private address, whoever names it: robots.txt, a redirect or a sitemap index. The pages it lists are crawled only if they are on the site you asked for.
-- **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain and cannot be combined with extra CA files (`--ca-file`/`FCB_CA_FILE`). The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA.
+- **Certificates on macOS** are checked against Mozilla's CA list, compiled in as of Dec 3, 2026 (`roots.blood`). This skips the system Keychain, which is slow to read. If a site's CA is not on that list, fcb tries again with the Keychain. Two things follow: a CA you marked as distrusted in the Keychain is still trusted if Mozilla lists it, and the list only changes when fcb is rebuilt. `FCB_KEYCHAIN=1` uses only the Keychain and cannot be combined with extra CA files (`--ca-file`/`FCB_CA_FILE`), refused at startup. The fallback has a unit test with a stand-in, not a test against a real Keychain-only CA; the TLS 1.2 unknown-issuer retry against the same outer roots is also unit-tested with stub roots, not on a Mac.
 
 ## Extra certificate authorities
 
@@ -63,9 +63,22 @@ fcb doesn't send these to the cloud: a private, loopback or link-local address, 
 
 In `FCB_CA_FILE` several files are separated by `:` on Unix and by `;` on Windows, because a Windows path such as `C:\certs\ca.pem` contains a colon of its own. `--ca-file` can be given as many times as needed on every system.
 
+## TLS 1.2 fallback (opt-in)
+
+TLS 1.2 is **off by default**. With `--tls12` (any command), a request that fails because the server refuses TLS 1.3 (`handshake_failure`, `protocol_version` or a connection cut during ServerHello) is repeated over TLS 1.2 in `tls12.blood`, `tls12_conn.blood` and `fetch12.blood`. Certificate and timeout failures never fall back; they are reported as they are.
+
+- Suites: ECDHE-{RSA,ECDSA} with AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305; groups X25519, P-256, P-384. No CBC, RC4 or static RSA.
+- Required: extended_master_secret and secure renegotiation (RFC 7627, RFC 5746). `--tls12-no-ems DOMAIN` (repeatable, or `FCB_TLS12_NO_EMS=a.org,b.org`) accepts servers of that domain and its subdomains without extended_master_secret; the error names the host when it is needed. There is no session resumption, renegotiation or client certificate support.
+- Certificate chain, expiry, host name and the ServerKeyExchange signature are checked as for TLS 1.3 (`pkg/tls`). `--ca-file` and the system roots apply to both versions. A `ServerHello.random` carrying the TLS 1.3 downgrade sentinel aborts, and the fallback ClientHello sends `TLS_FALLBACK_SCSV`.
+- Origins that needed TLS 1.2 are remembered for the run. If a remembered origin later fails over TLS 1.2, that same request is tried once more over TLS 1.3 before it fails, so a site that mixes TLS 1.2 and TLS 1.3 backends at one address does not lose pages.
+- Requests carrying credentials (`Authorization`, `Proxy-Authorization`, `Cookie`, `X-Api-Key`, or the Firecrawl API key) are **never** sent over TLS 1.2. The Firecrawl cloud request always uses TLS 1.3, even when `--tls12` is on.
+- TLS 1.2 obeys the same address policy as TLS 1.3 over IPv4 and IPv6 (including `[::1]`): LAN addresses are reachable from the command line unless `--public-only`, `serve` still needs `--allow-private`, and link-local/metadata addresses are always refused.
+- TLS 1.2 connections are kept alive and reused per origin in a small pool (up to 8 idle per origin, 16 in total), including across `serve` workers; each reuse takes the current request's deadline, and a connection the server closed or that timed out is discarded and a fresh one dialed. The trust store is loaded once and cached; on macOS without `FCB_KEYCHAIN`, a TLS 1.2 handshake refused with an unknown issuer is retried against the Keychain roots only after that failure. Redirects are followed hop by hop, so a fallback keeps the rewritten request: 301/302/303 turn POST into GET and drop body and `Content-*` headers; 307/308 preserve them.
+- The implementation is hand-written on Blood primitives and pre-alpha. `python3 tests/tls12_integration.py ./fcb` runs against a local `openssl s_server`; `python3 tests/tls12_hostile.py ./fcb` runs against a server written to misbehave (loopback only).
+
 ## Limits
 
-- **TLS 1.3 only.** TLS 1.2-only sites fail locally. Cloud fallback may help for `scrape` and `serve`.
+- **TLS 1.3, with opt-in TLS 1.2 fallback.** Without `--tls12`, TLS 1.2-only sites fail locally. Cloud fallback may help for `scrape` and `serve`.
 - **Strict HTTP/1.1 parser.** Some servers' replies are rejected as malformed (`bad reply at byte N`). No HTTP/2 client.
 - **No JavaScript rendering, PDFs or Office files locally.** A JavaScript-heavy page may return incomplete Markdown without triggering a retry.
 - **Charsets come from what the page declares:** a byte-order mark, the `Content-Type` header, or a `<meta>` tag near the top, as in browsers. A page that declares nothing is read as UTF-8, with no guessing. `fcb file` reads UTF-8 only.
@@ -85,7 +98,7 @@ sh install.sh --version 0.0.24          # about 240 MB in ~/.blood
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood pkg fetch     # the http package, pinned to v0.0.24 in package.lock
-blood test          # ok ... passed=51 failed=0
+blood test          # ok ... passed=70 failed=0
 blood build         # writes ./fcb (optimized; about 6 s on an M5 Max, 22 s on a 4-core VM)
 ```
 
@@ -109,8 +122,9 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 | File | What it does |
 |---|---|
 | `main.blood` | CLI, JSON envelopes, `crawl --out` files |
-| `fetch.blood` | Request headers, redirects, gzip, certificate roots, the metadata-address guard |
+| `fetch.blood` | Request headers, redirects, gzip, certificate roots, the metadata-address guard, `Web13` |
 | `roots_extra.blood` | `--ca-file` / `FCB_CA_FILE`, added to the system roots |
+| `tls12.blood`, `tls12_conn.blood`, `fetch12.blood` | TLS 1.2 client, record stream, HTTP/1.1 over it with a keep-alive pool and the opt-in fallback layer |
 | `charset.blood` | Text from bytes in any charset a page declares |
 | `scrape.blood` | One page: fetch, block detection, Cloud fallback |
 | `cloud.blood` | Firecrawl Cloud fallback |
@@ -118,6 +132,8 @@ blood build --target aarch64-pc-windows-msvc -o fcb-arm64.exe   # for ARM64, fro
 | `crawl.blood` | robots.txt, sitemaps, `map`, the crawl worker pool |
 | `serve.blood` | `/v2/scrape` server |
 | `tests/*_hostile.py` | sites, addresses and callers that misbehave, on loopback: `python3 tests/crawl_hostile.py ./fcb` |
+| `tests/tls12_integration.py` | TLS 1.2 against `openssl s_server`, with a damaging proxy and loopback servers |
+| `tests/tls12_hostile.py` | TLS 1.2 against a server written to misbehave, plus pooling, API-key and chunked-body cases |
 | `roots.blood` | Mozilla's CA certificates, generated by `tools/mkroots.py` |
 | `suffixes.blood` | the Public Suffix List and its lookup, generated by `tools/mksuffixes.py` |
 | `charset_tables.blood` | The WHATWG charset tables, generated by `tools/mkcharsets.py` |

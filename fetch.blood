@@ -106,19 +106,32 @@ pub shareable service Web {
     fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError };
 }
 
+/// The same network path without the TLS 1.2 fallback: always TLS 1.3. Credentialed requests
+/// (Firecrawl cloud, anything with Authorization/Cookie) go through this one.
+pub shareable service Web13 {
+    fn send13(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError };
+}
+
 priv fn send_direct(req: http.ClientRequest, follow: bool) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
     if follow { http.execute_with_redirects(req, http.RedirectConfig { allow_https_downgrade: true })? } else { http.Client.execute(req)? }
 }
 
 /// Sends through the ambient client.
-pub layer Direct: Web needs { http.Client } {
+pub layer Direct: Web, Web13 needs { http.Client } {
     fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } { send_direct(req, follow)? }
+    fn send13(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } { send_direct(req, follow)? }
 }
 
 /// Sends through the ambient client, then through the outer `Web` when a site's certificate comes
 /// from an authority this client does not know, such as a company proxy's.
-pub layer OrOuter: Web needs { http.Client, Web } {
+pub layer OrOuter: Web, Web13 needs { http.Client, Web } {
     fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } {
+        send_direct(req, follow) catch {
+            http.ClientError.Request { kind: http.RequestError.Tls { kind: .UnknownCa, .. }, .. } => Web.send(req, follow)?,
+            e => fail e,
+        }
+    }
+    fn send13(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } {
         send_direct(req, follow) catch {
             http.ClientError.Request { kind: http.RequestError.Tls { kind: .UnknownCa, .. }, .. } => Web.send(req, follow)?,
             e => fail e,

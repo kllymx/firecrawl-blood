@@ -1,0 +1,182 @@
+namespace fcb
+
+priv fn redirect_test_request() -> http.ClientRequest fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    h.append("Content-Type", "application/json")?
+    h.append("Content-Length", "7")?
+    h.append("Authorization", "Bearer secret")?
+    h.append("Cookie", "a=b")?
+    h.append("Proxy-Authorization", "Basic x")?
+    http.ClientRequest {
+        method: http.Method.Post,
+        url: "https://a.test/one",
+        headers: h,
+        body: http.ClientBody.Json { data: "{\"a\":1}" },
+    }
+}
+
+test "chunked bodies need the final CRLF and accept trailers" {
+    let plain = dechunk(b"4\r\nahoy\r\n0\r\n\r\n", 100, "u")?
+    assert std.text.from_utf8_lossy(plain) == "ahoy"
+    let with_trailers = dechunk(b"4\r\nahoy\r\n0\r\nX-One: 1\r\nX-Two: two\r\n\r\n", 100, "u")?
+    assert std.text.from_utf8_lossy(with_trailers) == "ahoy"
+    let cut_zero = try dechunk(b"4\r\nahoy\r\n0\r\n", 100, "u")
+    assert cut_zero.is_err()
+    let cut_trailer = try dechunk(b"4\r\nahoy\r\n0\r\nX-One: 1\r\n", 100, "u")
+    assert cut_trailer.is_err()
+    let cut_trailer_line = try dechunk(b"4\r\nahoy\r\n0\r\nX-One", 100, "u")
+    assert cut_trailer_line.is_err()
+    let huge = try dechunk(b"ffffffffffffffff\r\n", 100, "u")
+    assert huge.is_err()
+}
+
+test "redirects rewrite POST to GET and drop representation headers on 301/302/303" {
+    for status in [301u16, 302u16, 303u16] {
+        let cur = redirect_test_request()?
+        apply_redirect(mut cur, status, "/two")?
+        assert cur.method is .Get
+        assert cur.body is .Empty
+        assert cur.url == "https://a.test/two"
+        assert !cur.headers.contains("Content-Type")
+        assert !cur.headers.contains("Content-Length")
+    }
+    // Cross-origin redirects never carry credentials.
+    let cross = redirect_test_request()?
+    apply_redirect(mut cross, 307, "https://b.test/two")?
+    assert cross.url == "https://b.test/two"
+    assert !cross.headers.contains("Authorization")
+    assert !cross.headers.contains("Cookie")
+    assert !cross.headers.contains("Proxy-Authorization")
+}
+
+test "redirects 307 and 308 keep method, body and headers" {
+    for status in [307u16, 308u16] {
+        let cur = redirect_test_request()?
+        apply_redirect(mut cur, status, "/two")?
+        assert cur.method is .Post
+        assert cur.body is .Json { .. }
+        assert cur.url == "https://a.test/two"
+        assert cur.headers.contains("Content-Type")
+        assert cur.headers.contains("Content-Length")
+        assert cur.headers.contains("Authorization")
+    }
+}
+
+test "redirect rewrite rules match pkg/http" {
+    assert redirect_rewrites_to_get(301, .Post)
+    assert redirect_rewrites_to_get(302, .Post)
+    assert !redirect_rewrites_to_get(301, .Get)
+    assert redirect_rewrites_to_get(303, .Post)
+    assert redirect_rewrites_to_get(303, .Options)
+    assert !redirect_rewrites_to_get(303, .Get)
+    assert !redirect_rewrites_to_get(303, .Head)
+    assert !redirect_rewrites_to_get(307, .Post)
+    assert !redirect_rewrites_to_get(308, .Post)
+}
+
+test "credential headers are detected case-insensitively" {
+    let h = http.ClientHeaders.new()
+    h.append("User-Agent", "x")?
+    assert !has_credentials(h)
+    h.append("authorization", "Bearer x")?
+    assert has_credentials(h)
+    let c = http.ClientHeaders.new()
+    c.append("Cookie", "s=1")?
+    assert has_credentials(c)
+    let k = http.ClientHeaders.new()
+    k.append("X-Api-Key", "x")?
+    assert has_credentials(k)
+}
+
+priv fn head_ok(resp: str) -> bool {
+    let _ = parse_head(resp, "u") catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return false }
+    true
+}
+
+priv fn head_chunked(resp: str) -> bool {
+    let h = parse_head(resp, "u") catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return false }
+    h.chunked
+}
+
+test "HTTP parser takes exact versions and Transfer-Encoding tokens and one Location" {
+    assert head_ok("HTTP/1.1 200 OK\r\nContent-Length: 0")
+    assert head_ok("HTTP/1.0 200 OK\r\nContent-Length: 0")
+    assert !head_ok("HTTP/1.10 200 OK\r\nContent-Length: 0")
+    assert !head_ok("HTTP/1.1x 200 OK\r\nContent-Length: 0")
+    assert !head_ok("HTTP/2 200 OK\r\nContent-Length: 0")
+    assert head_chunked("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked")
+    assert head_chunked("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked")
+    assert !head_chunked("HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked")
+    assert !head_ok("HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked")
+    assert !head_ok("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip")
+    assert !head_ok("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked")
+    assert !head_ok("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked")
+    assert head_ok("HTTP/1.1 302 F\r\nLocation: /a\r\nContent-Length: 0")
+    assert !head_ok("HTTP/1.1 302 F\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 0")
+}
+
+priv fn redirect_probe(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+    if req.url == "https://a.test/one" {
+        assert req.method is .Post
+        let h = http.ClientHeaders.new()
+        h.append("Location", "/final") catch { e => fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Transport { detail: std.text.show(e) } } }
+        return http.ClientResponse { status: 302, headers: h, url: req.url.clone(), body: std.bytes.of_str("") }
+    }
+    if req.url == "https://a.test/final" {
+        assert req.method is .Get
+        assert req.body is .Empty
+        assert !req.headers.contains("Content-Type")
+        assert !req.headers.contains("Content-Length")
+        return http.ClientResponse { status: 200, headers: http.ClientHeaders.new(), url: req.url.clone(), body: std.bytes.of_str("<h1>ok</h1>") }
+    }
+    fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Transport { detail: "unexpected URL" } }
+}
+
+priv layer RedirectProbe: Web, Web13 {
+    fn send(req: http.ClientRequest, _follow: bool) -> http.ClientResponse fails { http.ClientError } { redirect_probe(req)? }
+    fn send13(req: http.ClientRequest, _follow: bool) -> http.ClientResponse fails { http.ClientError } { redirect_probe(req)? }
+}
+
+test "TLS 1.2 fallback layer follows redirects and keeps the rewritten hop" {
+    let h = http.ClientHeaders.new()
+    h.append("Content-Type", "text/plain")?
+    h.append("Content-Length", "7")?
+    let req = http.ClientRequest {
+        method: http.Method.Post,
+        url: "https://a.test/one",
+        headers: h,
+        body: http.ClientBody.Text { data: "payload" },
+        timeout: http.ClientTimeout { total_ms: 5000 },
+    }
+    provide { std.sys.Host, http.DnsLookup, RedirectProbe, OuterRoots.None, Tls12Fallback(false, [], true) } {
+        let resp = Web.send(req, true)?
+        assert resp.status == 200
+    }
+}
+
+test "only an unknown certificate authority asks outer roots for a TLS 1.2 retry" {
+    let unknown = http.ClientError.Request { method: .Get, url: "https://e.test/", kind: .Tls { kind: .UnknownCa, detail: "unknown certificate authority (UnknownIssuer) at depth 1" } }
+    assert unknown_ca_error(unknown)
+    let expired = http.ClientError.Request { method: .Get, url: "https://e.test/", kind: .Tls { kind: .Expired, detail: "Expired" } }
+    assert !unknown_ca_error(expired)
+    let transport = http.ClientError.Request { method: .Get, url: "https://e.test/", kind: .Transport { detail: "closed" } }
+    assert !unknown_ca_error(transport)
+}
+
+test "outer TLS 1.2 roots come from the enclosing TlsRoots provider, or nowhere" {
+    provide { std.sys.TlsRoots.Test } {
+        std.sys.TlsRoots.Test.set_pem(std.bytes.of_str(TEST_CA))
+        provide { OuterRoots.System } {
+            provide { std.sys.TlsRoots.Empty } {
+                let outer = OuterRoots.roots()?
+                assert match outer {
+                    .Some(store) => store.len() == 1,
+                    .None => false,
+                }
+            }
+        }
+    }
+    provide { OuterRoots.None } {
+        assert OuterRoots.roots()? is .None
+    }
+}

@@ -1,0 +1,766 @@
+/// HTTP/1.1 over TLS 1.2, for the sites that refuse TLS 1.3 (see tls12.blood).
+///
+/// `Tls12Fallback` wraps the program's `Web`: a request is sent as usual (TLS 1.3), and only when
+/// the flag is on and the handshake fails in a way that means "this server does not speak TLS 1.3"
+/// is it repeated over TLS 1.2. Certificate failures never fall back: they are reported as they
+/// are. Origins that needed 1.2 are remembered for the run, and if one later fails over 1.2 the
+/// same request is tried once more over TLS 1.3 before it is rejected. Connections are kept
+/// alive per origin in a small pool, and requests carrying credentials never use TLS 1.2.
+namespace fcb
+
+/// Whether a failure says the server cannot do TLS 1.3 (and a certificate or a timeout does not).
+pub fn tls12_worth_trying(e: http.ClientError) -> bool {
+    match e {
+        http.ClientError.Request { kind: http.RequestError.Tls { kind, detail }, .. } => {
+            let k = kind
+            if k is .Handshake || k is .Protocol {
+                return detail.contains("Alert { code: 40") || detail.contains("Alert { code: 70")
+                    || detail.contains("Alert { code: 71") || detail.contains("VersionDowngrade")
+                    || detail.contains("NoCommonSuite") || detail.contains("NoCommonGroup")
+                    || detail.contains("NoCommonSignature")
+            }
+            k is .Closed && detail.contains("Truncated") && detail.contains("ServerHello")
+        },
+        _ => false,
+    }
+}
+
+priv fn tls_http_err(url: str, k: http.TlsErrorKind, detail: str) -> http.ClientError {
+    http.ClientError.Request { method: http.Method.Get, url: url.clone(), kind: http.RequestError.Tls { kind: k, detail: detail.clone() } }
+}
+
+priv fn transport_err(url: str, detail: str) -> http.ClientError {
+    http.ClientError.Request { method: http.Method.Get, url: url.clone(), kind: http.RequestError.Transport { detail: detail.clone() } }
+}
+
+priv fn map_12(url: str, e: Tls12Error) -> http.ClientError {
+    match e.kind {
+        .Cert => {
+            let k = if e.detail.contains("UnknownIssuer") { http.TlsErrorKind.UnknownCa }
+                else if e.detail.contains("NameMismatch") { http.TlsErrorKind.HostnameMismatch }
+                else if e.detail.contains("Expired") || e.detail.contains("NotYetValid") { http.TlsErrorKind.Expired }
+                else { http.TlsErrorKind.BadCert }
+            tls_http_err(url, k, e.show())
+        },
+        .Alert | .Protocol | .Unsupported | .Downgrade => tls_http_err(url, http.TlsErrorKind.Handshake, e.show()),
+        .Closed => tls_http_err(url, http.TlsErrorKind.Closed, e.show()),
+        .Timeout => transport_err(url, "tls1.2: timed out"),
+        .Io => transport_err(url, e.show()),
+    }
+}
+
+/// Credential headers that must never be sent over the TLS 1.2 fallback.
+pub fn has_credentials(headers: http.ClientHeaders) -> bool {
+    for h in headers.entries() {
+        let n = std.text.lower(h.name)
+        if n == "authorization" || n == "proxy-authorization" || n == "cookie" || n == "x-api-key" || n == "api-key" {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- response parsing
+
+priv fn find_crlf2(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 3 < b.len {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 { return i }
+        i += 1
+    }
+    b.len
+}
+
+priv struct Head {
+    status: u16
+    headers: http.ClientHeaders
+    chunked: bool
+    length: Option<u64>
+    http11: bool
+    conn_close: bool
+    conn_keep: bool
+}
+
+/// A decimal number and nothing else: `parse_u64` alone takes a sign.
+priv fn digits(s: str) -> Option<u64> {
+    if s.len() == 0 || s.byte(0) < '0' || s.byte(0) > '9' { return .None }
+    let n = std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(n)
+}
+
+priv fn parse_head(text: str, url: str) -> Head fails { http.ClientError } {
+    let lines = text.split("\r\n")
+    if lines.len() == 0 { fail transport_err(url, "empty response") }
+    let first = lines[0].clone()
+    let parts = first.split(" ")
+    if parts.len() < 2 { fail transport_err(url, "bad status line") }
+    let version = parts[0].clone()
+    let http11 = version == "HTTP/1.1"
+    if version != "HTTP/1.1" && version != "HTTP/1.0" { fail transport_err(url, "bad status line") }
+    let code = digits(parts[1]) ?? fail transport_err(url, "bad status code")
+    if parts[1].len() != 3 || code < 100 || code > 599 { fail transport_err(url, "bad status code") }
+    let status = code.to_u16()
+    let h = http.ClientHeaders.new()
+    let chunked = false
+    let length: Option<u64> = .None
+    let saw_location = false
+    for i in 1..lines.len() {
+        let l = lines[i].clone()
+        let colon = l.find(":") catch { _ => fail transport_err(url, "bad header line") }
+        let name = l[0..colon].trim()
+        let value = l[(colon + 1)..l.len()].trim()
+        if name.len() == 0 { fail transport_err(url, "bad header") }
+        h.append(name, value) catch { _ => fail transport_err(url, "bad header") }
+        let ln = std.text.lower(name)
+        if ln == "location" {
+            if saw_location { fail transport_err(url, "multiple Location headers") }
+            saw_location = true
+        }
+        if ln == "transfer-encoding" {
+            let enc = std.text.lower(value)
+            if enc.len() == 0 { fail transport_err(url, "bad Transfer-Encoding") }
+            for tok in enc.split(",") {
+                let coding = tok.trim()
+                if coding != "chunked" { fail transport_err(url, "unsupported Transfer-Encoding") }
+                if chunked { fail transport_err(url, "repeated Transfer-Encoding") }
+                chunked = true
+            }
+        }
+        if ln == "content-length" {
+            let n = digits(value) ?? fail transport_err(url, "bad Content-Length")
+            if length is .Some(prev) && prev != n { fail transport_err(url, "conflicting Content-Length") }
+            length = .Some(n)
+        }
+    }
+    let conn = std.text.lower(h.get("Connection") ?? "")
+    Head { status, headers: h, chunked, length, http11, conn_close: conn.contains("close"), conn_keep: conn.contains("keep-alive") }
+}
+
+/// How far a chunked body has been read, so that each byte is looked at once however it arrives.
+priv struct Chunks {
+    at: u64 = 0
+    trailing: bool = false
+    done: bool = false
+    body: std.bytes.Bytes
+}
+
+/// Takes every whole chunk that `raw` holds after `c.at`, then the trailer section ending in an
+/// empty line after the zero-size chunk. A chunked body is complete only after that final CRLF.
+priv fn take_chunks(mut c: Chunks, raw: [u8], max: u64, url: str) fails { http.ClientError } {
+    while !c.done {
+        let eol = std.bytes.find(raw, c.at, raw.len, b"\r\n")
+        if eol >= raw.len {
+            if raw.len - c.at > 4096 { fail transport_err(url, "bad chunked framing") }
+            return
+        }
+        if eol - c.at > 4096 { fail transport_err(url, "bad chunked framing") }
+        if c.trailing {
+            if eol == c.at {
+                c.at = eol + 2
+                c.done = true
+                return
+            }
+            // One trailer field line; the next CRLF ends the trailer section.
+            c.at = eol + 2
+            continue()
+        }
+        let line = std.text.from_utf8_lossy(raw[c.at..eol])
+        let semi = line.find(";") ?? line.len()
+        let text = line[0..semi].trim()
+        if text.starts_with("+") { fail transport_err(url, "bad chunk size") }
+        let size = std.num.parse_u64_radix(text, 16) ?? fail transport_err(url, "bad chunk size")
+        if size == 0 {
+            c.trailing = true
+            c.at = eol + 2
+            continue()
+        }
+        // The size is the server's word: compare, never add it to anything.
+        if size > max || c.body.len() > max - size { fail transport_err(url, "response too large") }
+        let from = eol + 2
+        if raw.len - from < size + 2 { return }
+        if raw[from + size] != 13 || raw[from + size + 1] != 10 { fail transport_err(url, "bad chunk end") }
+        c.body.push_bytes(raw[from..(from + size)])
+        c.at = from + size + 2
+    }
+}
+
+/// Decodes a chunked body that is complete in `raw`.
+priv fn dechunk(raw: [u8], max: u64, url: str) -> Vec<u8> fails { http.ClientError } {
+    let c = Chunks { body: std.bytes.Bytes.new() }
+    take_chunks(mut c, raw, max, url)?
+    if !c.done { fail transport_err(url, "truncated chunked body") }
+    std.bytes.Bytes.into_vec(move c.body)
+}
+
+// ---------------------------------------------------------------- connection pool and roots cache
+
+priv const POOL_MAX: u64 = 16
+priv const POOL_PER_ORIGIN: u64 = 8
+
+/// A live TLS 1.2 connection kept for reuse. A small pool of these is shared by all requests of
+/// the layer; concurrent requests take different connections and return them afterwards.
+priv linear struct Pooled12 {
+    origin: str
+    conn: Conn12
+}
+
+priv enum PoolSlot {
+    Empty,
+    Ready { origin: str, conn: Conn12 },
+}
+
+priv struct PoolState {
+    slots: Vec<PoolSlot>
+    roots: Option<tls.TrustStore>
+    outer: Option<tls.TrustStore>
+    outer_loaded: bool
+}
+
+priv fn pool_state_new() -> PoolState {
+    PoolState { slots: Vec.new_linear<PoolSlot>(), roots: Option.None, outer: Option.None, outer_loaded: false }
+}
+
+priv fn pool_slot_drop(move slot: PoolSlot) needs { std.sys.Net, std.sys.Poll } {
+    match move slot {
+        .Empty => (),
+        .Ready { origin: _, conn } => conn.close(),
+    }
+}
+
+priv fn pool_state_drop(move st: PoolState) needs { std.sys.Net, std.sys.Poll } {
+    let PoolState { slots, roots: _, outer: _, outer_loaded: _ } = move st
+    for slot in move slots {
+        pool_slot_drop(move slot)
+    }
+}
+
+priv fn pool_release(move pool: std.sync.Shared<std.sync.Mutex<PoolState>>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_mutex_with<PoolState>(move pool, |move st: PoolState| {
+        pool_state_drop(move st)
+    })
+}
+
+/// Takes an idle connection for `origin` out of the pool, if there is one.
+priv fn pool_take(pool: view std.sync.Shared<std.sync.Mutex<PoolState>>, origin: str) -> Option<Conn12> {
+    let slot: PoolSlot = std.sync.Shared.with_mutex<PoolState, PoolSlot>(pool, |mut st: PoolState| -> PoolSlot {
+        let n = st.slots.len_linear()
+        for i in 0..n {
+            if st.slots[i] is .Ready { origin: o, .. } && o == origin {
+                return std.mem.replace<PoolSlot>(mut st.slots[i], PoolSlot.Empty)
+            }
+        }
+        PoolSlot.Empty
+    })
+    match move slot {
+        .Ready { origin: _, conn } => Option.Some(conn),
+        .Empty => Option.None,
+    }
+}
+
+/// Returns a keep-alive connection to the pool; closes it if the pool is full.
+priv fn pool_put(pool: view std.sync.Shared<std.sync.Mutex<PoolState>>, origin: str, move conn: Conn12) needs { std.sys.Net, std.sys.Poll } {
+    let rejected: Option<PoolSlot> = std.sync.Shared.with_mutex<PoolState, Option<PoolSlot>>(pool, |mut st: PoolState| -> Option<PoolSlot> {
+        let n = st.slots.len_linear()
+        let same: u64 = 0
+        let free: Option<u64> = Option.None
+        for i in 0..n {
+            if st.slots[i] is .Ready { origin: o, .. } {
+                if o == origin { same += 1 }
+            } else if st.slots[i] is .Empty {
+                if free is .None { free = Option.Some(i) }
+            }
+        }
+        if same >= POOL_PER_ORIGIN {
+            return Option.Some(PoolSlot.Ready { origin: origin.clone(), conn: move conn })
+        }
+        if free is .Some(i) {
+            let prev = std.mem.replace<PoolSlot>(mut st.slots[i], PoolSlot.Ready { origin: origin.clone(), conn: move conn })
+            return Option.Some(prev)
+        }
+        if n < POOL_MAX {
+            st.slots.push_linear(PoolSlot.Ready { origin: origin.clone(), conn: move conn })
+            return Option.None
+        }
+        Option.Some(PoolSlot.Ready { origin: origin.clone(), conn: move conn })
+    })
+    if move rejected is .Some(slot) { pool_slot_drop(move slot) }
+}
+
+/// Loads the trust store once per pool and reuses it for later connections.
+priv fn pool_roots(pool: view std.sync.Shared<std.sync.Mutex<PoolState>>) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Tls12Error } {
+    let cached: Option<tls.TrustStore> = std.sync.Shared.with_mutex<PoolState, Option<tls.TrustStore>>(pool, |mut st: PoolState| -> Option<tls.TrustStore> {
+        match st.roots {
+            .Some(r) => Option.Some(r.clone()),
+            .None => Option.None,
+        }
+    })
+    if move cached is .Some(r) { return r }
+    let loaded = tls.TrustStore.system() catch { _ => fail e12(.Cert, "could not load the trusted root certificates") }
+    let chosen: tls.TrustStore = std.sync.Shared.with_mutex<PoolState, tls.TrustStore>(pool, |mut st: PoolState| -> tls.TrustStore {
+        match st.roots {
+            .Some(r) => r.clone(),
+            .None => {
+                let copy = loaded.clone()
+                st.roots = Option.Some(loaded)
+                copy
+            },
+        }
+    })
+    chosen
+}
+
+/// Trust anchors outside the inner root store, used only after a TLS 1.2 handshake is refused for
+/// an unknown authority. On macOS without FCB_KEYCHAIN the inner store is Mozilla plus extras;
+/// this is the Keychain (plus extras) the TLS 1.3 client already falls back to.
+pub shareable service OuterRoots default OuterRoots.None {
+    fn roots() -> Option<tls.TrustStore> fails { std.sys.IoError };
+}
+
+pub layer OuterRoots.None: OuterRoots {
+    fn roots() -> Option<tls.TrustStore> fails { std.sys.IoError } { Option.None }
+}
+
+/// The enclosing `std.sys.TlsRoots` store, used as the outer chain of a TLS 1.2 fallback. On
+/// macOS this is wrapped around the Keychain (and extra CAs) by `main`.
+pub layer OuterRoots.System: OuterRoots needs { std.sys.TlsRoots } {
+    fn roots() -> Option<tls.TrustStore> fails { std.sys.IoError } {
+        let base = std.sys.TlsRoots.system_roots()?
+        let store = tls.TrustStore.from_source(base) catch { _ => fail std.sys.io(.Invalid, "could not load the system trusted root certificates") }
+        Option.Some(store)
+    }
+}
+
+priv fn pool_outer_roots(pool: view std.sync.Shared<std.sync.Mutex<PoolState>>) -> Option<tls.TrustStore> needs { OuterRoots } {
+    let was_loaded = std.sync.Shared.with_mutex<PoolState, bool>(pool, |mut st: PoolState| -> bool { st.outer_loaded })
+    if was_loaded {
+        return std.sync.Shared.with_mutex<PoolState, Option<tls.TrustStore>>(pool, |mut st: PoolState| -> Option<tls.TrustStore> {
+            match st.outer {
+                .Some(s) => Option.Some(s.clone()),
+                .None => Option.None,
+            }
+        })
+    }
+    let loaded: Option<tls.TrustStore> = OuterRoots.roots() catch { std.sys.IoError { .. } => Option.None }
+    std.sync.Shared.with_mutex<PoolState, Option<tls.TrustStore>>(pool, |mut st: PoolState| -> Option<tls.TrustStore> {
+        st.outer_loaded = true
+        if loaded is .Some(s) {
+            st.outer = Option.Some(s.clone())
+            return Option.Some(s.clone())
+        }
+        match st.outer {
+            .Some(s) => Option.Some(s.clone()),
+            .None => Option.None,
+        }
+    })
+}
+
+// ---------------------------------------------------------------- request and redirect helpers
+
+/// Whether a redirect with `status` turns `method` into GET (as pkg/http does).
+pub fn redirect_rewrites_to_get(status: u16, method: http.Method) -> bool {
+    if status == 303 { return !(method is .Get) && !(method is .Head) }
+    if status == 301 || status == 302 { return method is .Post }
+    false
+}
+
+priv fn drop_representation_headers(mut headers: http.ClientHeaders) {
+    let names: Vec<str> = []
+    for h in headers.entries() {
+        let ln = std.text.lower(h.name)
+        if ln.starts_with("content-") || ln == "expect" || ln == "trailer" || ln == "transfer-encoding" {
+            names.push(h.name.clone())
+        }
+    }
+    for n in names { let _ = headers.remove(n) }
+}
+
+priv fn client_body_zeroize(move b: http.ClientBody) {
+    match move b {
+        .Empty => (),
+        .Bytes { data } => data.zeroize(),
+        .Text { data } => std.text.zeroize(mut data),
+        .Json { data } => std.text.zeroize(mut data),
+    }
+}
+
+/// Applies one redirect to `cur`: resolves `loc`, drops credentials when the origin changes, and
+/// for 301/302/303 switches to GET, empties the body and removes representation headers; 307/308
+/// keep the method, body and headers. Returns the new URL.
+pub fn apply_redirect(mut cur: http.ClientRequest, status: u16, loc: str) fails { http.ClientError } {
+    let base = origin_of(cur.url)
+    let next = std.url.resolve(cur.url, loc) catch { _ => fail transport_err(cur.url, "bad redirect") }
+    if next.userinfo.len() > 0 { fail transport_err(cur.url, "a redirect with a user or password") }
+    let to = next.href()
+    let next_url = to[..(to.find("#") ?? to.len())].clone()
+    if base != origin_of(next_url) {
+        let _ = cur.headers.remove("Authorization")
+        let _ = cur.headers.remove("Cookie")
+        let _ = cur.headers.remove("Proxy-Authorization")
+    }
+    if redirect_rewrites_to_get(status, cur.method) {
+        cur.method = http.Method.Get
+        let old = std.mem.replace<http.ClientBody>(mut cur.body, http.ClientBody.Empty)
+        client_body_zeroize(move old)
+        drop_representation_headers(mut cur.headers)
+    }
+    cur.url = next_url
+}
+
+/// The request with a different URL; what identifies the caller stays with the origin it was for.
+priv fn with_url(req: http.ClientRequest, url: str) -> http.ClientRequest {
+    let out = http.ClientRequest { url: url.clone(), ..req.clone() }
+    if origin_of(req.url) != origin_of(url) {
+        for h in ["Authorization", "Cookie", "Proxy-Authorization"] { let _ = out.headers.remove(h) }
+    }
+    out
+}
+
+pub fn origin_of(url: str) -> str {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return "" }
+    u.origin()
+}
+
+/// Whether `list` names `host` or a domain it belongs to. An address, or a name without dots, has
+/// to be that very host.
+pub fn names_host(list: Vec<str>, host: str) -> bool {
+    let h = std.text.lower(host)
+    let address = !(http.parse_ip(h) is .None)
+    for d in list {
+        let n = std.text.lower(d)
+        if n.starts_with(".") { n = n[1..].clone() }
+        if h == n || (!address && n.contains(".") && h.ends_with(".$n")) { return true }
+    }
+    false
+}
+
+priv fn is_redirect(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+// ---------------------------------------------------------------- reading one exchange
+
+priv enum Exchange12 {
+    Done { resp: http.ClientResponse, keep: Option<Conn12> },
+    Failed { err: http.ClientError },
+}
+
+/// Sends `rq` on an owned connection once. On success returns the response and keeps the
+/// connection only when the reply allows reuse; otherwise the connection is closed here.
+priv fn exchange12(move c: Conn12, rq: [u8], no_body: bool, url: str, max: u64) -> Exchange12
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let result = read_response(mut c, rq, no_body, url, max)
+    match result {
+        .Ok(pair) => {
+            let (resp, keep) = pair
+            if keep {
+                Exchange12.Done { resp, keep: Option.Some(move c) }
+            } else {
+                c.close()
+                Exchange12.Done { resp, keep: Option.None }
+            }
+        },
+        .Err(err) => {
+            c.close()
+            Exchange12.Failed { err }
+        },
+    }
+}
+
+priv fn tls12_cert_error(e: http.ClientError) -> bool {
+    match e {
+        http.ClientError.Request { kind: http.RequestError.Tls { kind, .. }, .. } => {
+            kind is .Expired || kind is .HostnameMismatch || kind is .UnknownCa || kind is .BadCert
+        },
+        _ => false,
+    }
+}
+
+priv fn stale_retryable(e: http.ClientError) -> bool {
+    match e {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Transport { .. } => true,
+            http.RequestError.Tls { kind, .. } => kind is .Closed,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn idempotent_method(m: http.Method) -> bool {
+    m is .Get || m is .Head || m is .Options
+}
+
+priv fn read_response(mut c: Conn12, rq: [u8], no_body: bool, url: str, max: u64) -> Result<(http.ClientResponse, bool), http.ClientError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        c.write_all(rq) catch { e => fail map_12(url, e) }
+        let buf = std.bytes.Bytes.new()
+        let seen: u64 = 0
+        let interim: u64 = 0
+        let head = Head { status: 0, headers: http.ClientHeaders.new(), chunked: false, length: .None, http11: false, conn_close: false, conn_keep: false }
+        loop () {
+            let he = find_crlf2(buf.view_of(), seen)
+            if he < buf.len() {
+                head = parse_head(std.text.from_utf8_lossy(buf.view_of()[0..he]), url)?
+                buf.consume(he + 4)
+                seen = 0
+                if head.status >= 200 { break }
+                // 100 Continue, 103 Early Hints: the real answer is still to come.
+                interim += 1
+                if interim > 8 || head.status == 101 { fail transport_err(url, "unexpected interim responses") }
+                continue()
+            }
+            seen = if buf.len() > 3 { buf.len() - 3 } else { 0 }
+            if buf.len() > 65536 { fail transport_err(url, "response headers too large") }
+            let more = c.read_some(16384) catch { e => fail map_12(url, e) }
+            if more.len() == 0 { fail transport_err(url, "connection closed before the response head") }
+            buf.push_bytes(more.view_of())
+        }
+        let no_content = no_body || head.status == 204 || head.status == 304
+        let keep_ok = !head.conn_close && (head.http11 || head.conn_keep)
+        if no_content {
+            let leftover = buf.len() > 0
+            let reusable = keep_ok && !leftover
+            return Result.Ok((http.ClientResponse { status: head.status, headers: head.headers, method: http.Method.Get, url: url.clone() }, reusable))
+        }
+        // Body: up to its declared end, or to the end of the stream, which must be a real one: a
+        // connection cut without close_notify is an error, not a short page.
+        let chunks = Chunks { body: std.bytes.Bytes.new() }
+        if !head.chunked && head.length is .Some(n) && n > max { fail transport_err(url, "response too large") }
+        loop () {
+            if head.chunked { take_chunks(mut chunks, buf.view_of(), max, url)?; if chunks.done { break } }
+            else if head.length is .Some(n) && buf.len() >= n { break }
+            // Chunk framing may add to a body, but not without bound.
+            if buf.len() > (if head.chunked { max * 2 } else { max }) + 1048576 { fail transport_err(url, "response too large") }
+            let more = c.read_some(65536) catch { e => fail map_12(url, e) }
+            if more.len() == 0 { break }
+            buf.push_bytes(more.view_of())
+        }
+        let leftover: bool = if head.chunked {
+            chunks.at < buf.len()
+        } else if head.length is .Some(n) { buf.len() > n } else { false }
+        let body: Vec<u8> = if head.chunked {
+            if !chunks.done { fail transport_err(url, "truncated chunked body") }
+            std.bytes.Bytes.into_vec(move chunks.body)
+        } else if head.length is .Some(n) {
+            if buf.len() < n { fail transport_err(url, "response body shorter than Content-Length") }
+            buf.view_of()[0..n].to_vec()
+        } else { std.bytes.Bytes.into_vec(move buf) }
+        if body.len() > max { fail transport_err(url, "response too large") }
+        let framed = head.chunked || head.length is .Some(_)
+        let reusable = keep_ok && framed && !leftover
+        Result.Ok((http.ClientResponse { status: head.status, headers: head.headers, body, method: http.Method.Get, url: url.clone() }, reusable))
+    } catch {
+        e => Result.Err(e)
+    }
+}
+
+pub fn unknown_ca_error(e: http.ClientError) -> bool {
+    match e {
+        http.ClientError.Request { kind: http.RequestError.Tls { kind, detail }, .. } => {
+            kind is .UnknownCa || detail.contains("UnknownIssuer")
+        },
+        _ => false,
+    }
+}
+
+priv fn dial12_roots(addrs: Vec<str>, port: u16, host: str, deadline: u64, allow_private: bool, allow_no_ems: bool, roots: tls.TrustStore, url: str) -> Conn12
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.ClientError } {
+    let last = e12(.Io, "no usable IP address")
+    for a in addrs {
+        if !allow_private && http.is_private(a) { fail transport_err(url, "$host resolves to a private address ($a) and private networks are not allowed") }
+        if http.parse_ip(a) is .None { continue }
+        let now = std.sys.Clock.now()
+        if now >= deadline { last = e12(.Timeout, "timed out"); break }
+        let got: Result<Conn12, Tls12Error> = try connect12_roots(a, port, host, deadline, allow_no_ems, roots)
+        match got {
+            .Ok(c2) => return c2,
+            .Err(e) => {
+                // A certificate or protocol failure is the server's answer: do not try other addresses for it.
+                if e.kind is .Cert || e.kind is .Downgrade { fail map_12(url, e) }
+                last = e
+            },
+        }
+    }
+    fail map_12(url, last)
+}
+
+priv fn dial12_pool(pool: view std.sync.Shared<std.sync.Mutex<PoolState>>, addrs: Vec<str>, port: u16, host: str, deadline: u64, allow_private: bool, allow_no_ems: bool, url: str) -> Conn12
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, OuterRoots } fails { http.ClientError } {
+    let roots = pool_roots(pool) catch { e => fail map_12(url, e) }
+    match try dial12_roots(addrs, port, host, deadline, allow_private, allow_no_ems, roots, url) {
+        .Ok(c) => c,
+        .Err(e) => {
+            if unknown_ca_error(e) {
+                match pool_outer_roots(pool) {
+                    .Some(outer) => dial12_roots(addrs, port, host, deadline, allow_private, allow_no_ems, outer, url)?,
+                    .None => fail e,
+                }
+            } else { fail e }
+        },
+    }
+}
+
+/// One request over TLS 1.2 to `req.url` (no redirects), using the connection pool. `no_ems`
+/// names the hosts that may do without extended_master_secret.
+priv fn fetch12_on(req: http.ClientRequest, allow_private: bool, no_ems: Vec<str>, pool: view std.sync.Shared<std.sync.Mutex<PoolState>>) -> http.ClientResponse
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, OuterRoots } fails { http.ClientError } {
+    let url = req.url.clone()
+    if has_credentials(req.headers) { fail http.ClientError.Request { method: req.method, url: url.clone(), kind: http.RequestError.Tls { kind: .Handshake, detail: "credential headers are never sent over TLS 1.2" } } }
+    let verb = match req.method {
+        .Get => "GET", .Head => "HEAD", .Post => "POST", .Options => "OPTIONS",
+        _ => fail http.ClientError.Request { method: req.method, url: url.clone(), kind: http.RequestError.Tls { kind: .Handshake, detail: "the TLS 1.2 fallback does not send this method" } },
+    }
+    let body: Vec<u8> = match req.body {
+        .Empty => [],
+        .Bytes { data } => data.clone(),
+        .Text { data } => std.bytes.of_str(data),
+        .Json { data } => std.bytes.of_str(data),
+    }
+    let u = std.url.parse(url) catch { _ => fail transport_err(url, "bad url") }
+    if u.scheme != "https" { fail transport_err(url, "TLS 1.2 fallback is for https") }
+    let host = u.host.clone()
+    let port: u16 = u.port ?? 443
+    let timeout_ms = if req.timeout.total_ms == 0 { 30000 } else { req.timeout.total_ms }
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let target = if u.path.len() == 0 { "/" } else { u.path.clone() }
+    let line = target.clone()
+    if u.query is .Some(qq) { line = "$target?$qq" }
+    let hostline = if u.port is .Some(p) { "$host:$p" } else { host.clone() }
+    let rq = "$verb $line HTTP/1.1\r\nHost: $hostline\r\n"
+    for h in req.headers.entries() {
+        let ln = std.text.lower(h.name)
+        if ln == "host" || ln == "connection" || ln == "content-length" || ln == "transfer-encoding" { continue }
+        rq.push("${h.name}: ")
+        rq.push(std.text.from_utf8_lossy(h.value.view_of()))
+        rq.push("\r\n")
+    }
+    if req.body is .Json { .. } && !req.headers.contains("Content-Type") { rq.push("Content-Type: application/json\r\n") }
+    if body.len() > 0 || verb == "POST" { rq.push("Content-Length: ${body.len()}\r\n") }
+    rq.push("Connection: keep-alive\r\n\r\n")
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(rq)
+    wire.push_bytes(body.view_of())
+    let origin = origin_of(url)
+    let prior: Option<Conn12> = pool_take(pool, origin)
+    let reused = prior is .Some(_)
+    let first: Conn12 = match move prior {
+        .Some(c) => c,
+        .None => {
+            let now = std.sys.Clock.now()
+            if now >= deadline { fail transport_err(url, "timed out") }
+            let addrs = http.HostLookup.resolve(host) catch { _ => fail transport_err(url, "dns: no address for $host") }
+            dial12_pool(pool, addrs, port, host, deadline, allow_private, names_host(no_ems, host), url)?
+        },
+    }
+    first.set_deadline(deadline)
+    let ex = exchange12(move first, wire.view_of(), verb == "HEAD", url, req.max_response_bytes)
+    match move ex {
+        .Done { resp, keep } => {
+            if move keep is .Some(c) { pool_put(pool, origin, move c) }
+            return resp
+        },
+        .Failed { err } => {
+            if reused && idempotent_method(req.method) && stale_retryable(err) {
+                let now = std.sys.Clock.now()
+                if now + 1_000_000 < deadline {
+                    let addrs = http.HostLookup.resolve(host) catch { _ => fail err }
+                    let fresh = dial12_pool(pool, addrs, port, host, deadline, allow_private, names_host(no_ems, host), url)?
+                    let ex2 = exchange12(move fresh, wire.view_of(), verb == "HEAD", url, req.max_response_bytes)
+                    match move ex2 {
+                        .Done { resp, keep } => {
+                            if move keep is .Some(c) { pool_put(pool, origin, move c) }
+                            return resp
+                        },
+                        .Failed { err: e2 } => fail e2,
+                    }
+                }
+            }
+            fail err
+        },
+    }
+}
+
+/// One request over TLS 1.2 with its own short-lived pool (used by tests and callers outside
+/// `Tls12Fallback`).
+pub fn fetch12_once(req: http.ClientRequest, allow_private: bool, no_ems: Vec<str>) -> http.ClientResponse
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, OuterRoots } fails { http.ClientError } {
+    let pool: std.sync.Shared<std.sync.Mutex<PoolState>> = std.sync.Shared.new_mutex<PoolState>(pool_state_new())
+    defer pool_release(move pool)
+    fetch12_on(req, allow_private, no_ems, pool)?
+}
+
+/// Sends through the outer `Web`, and over TLS 1.2 when that outer one failed because the
+/// server has no TLS 1.3. Servers are remembered by origin, so plain http and other ports of the
+/// same host are left alone. `allow_private` is the same network policy the client runs with.
+/// TLS 1.2 is only tried when `enabled` is true (the `--tls12` flag).
+pub layer Tls12Fallback(allow_private: bool, no_ems: Vec<str>, enabled: bool): Web
+    needs { Web, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, OuterRoots } {
+    let known: std.sync.Shared<std.sync.Mutex<std.Set<str>>> = std.sync.Shared.new_mutex<std.Set<str>>(std.Set.new<str>())
+    let pool: std.sync.Shared<std.sync.Mutex<PoolState>> = std.sync.Shared.new_mutex<PoolState>(pool_state_new())
+    defer pool_release(move pool)
+
+    fn send(req: http.ClientRequest, follow: bool) -> http.ClientResponse fails { http.ClientError } {
+        if !enabled { return Web.send(req, follow)? }
+        // Requests carrying credentials (Authorization, Cookie, ...) are always TLS 1.3 only.
+        if has_credentials(req.headers) { return Web.send(req, follow)? }
+        let total = if req.timeout.total_ms == 0 { 30000 } else { req.timeout.total_ms }
+        let deadline = http.read_deadline(std.sys.Clock.now(), total)
+        // Follow redirects here, hop by hop, so a fallback after a redirect keeps the rewritten
+        // method, body and headers of that hop instead of resending the original request.
+        let cur: http.ClientRequest = req.clone()
+        let hops: u64 = 0
+        loop () {
+            let host = origin_of(cur.url)
+            if host.len() == 0 { fail transport_err(cur.url, "bad url") }
+            let in_known = std.sync.Shared.with_mutex<std.Set<str>, bool>(known, |mut s: std.Set<str>| -> bool { s.contains(host) })
+            let known_now = host.starts_with("https://") && in_known
+            let now = std.sys.Clock.now()
+            if now + 1_000_000 >= deadline { fail transport_err(cur.url, "timed out") }
+            let remaining = (deadline - now) / 1_000_000
+            let one = http.ClientRequest { timeout: http.ClientTimeout { total_ms: remaining }, ..cur.clone() }
+            let resp: http.ClientResponse = if known_now {
+                let r12: Result<http.ClientResponse, http.ClientError> = try fetch12_on(one, allow_private, no_ems, pool)
+                match r12 {
+                    .Ok(x) => x,
+                    .Err(e) => {
+                        // It may have learnt TLS 1.3 meanwhile: try the same hop over 1.3 before failing.
+                        std.sync.Shared.with_mutex<std.Set<str>, ()>(known, |mut s: std.Set<str>| -> () { let _ = s.remove(host) })
+                        if tls12_cert_error(e) { fail e }
+                        let after = std.sys.Clock.now()
+                        if after + 1_000_000 >= deadline { fail e }
+                        let rem13 = (deadline - after) / 1_000_000
+                        let one13 = http.ClientRequest { timeout: http.ClientTimeout { total_ms: rem13 }, ..cur.clone() }
+                        let r13: Result<http.ClientResponse, http.ClientError> = try Web.send(one13, false)
+                        match r13 {
+                            .Ok(x) => x,
+                            .Err(_) => fail e,
+                        }
+                    },
+                }
+            } else {
+                let r: Result<http.ClientResponse, http.ClientError> = try Web.send(one, false)
+                match r {
+                    .Ok(x) => x,
+                    .Err(e) => if tls12_worth_trying(e) {
+                        let after = std.sys.Clock.now()
+                        if after + 1_000_000 >= deadline { fail transport_err(cur.url, "timed out") }
+                        let rem12 = (deadline - after) / 1_000_000
+                        let one12 = http.ClientRequest { timeout: http.ClientTimeout { total_ms: rem12 }, ..cur.clone() }
+                        let x = fetch12_on(one12, allow_private, no_ems, pool)?
+                        if host.starts_with("https://") {
+                            std.sync.Shared.with_mutex<std.Set<str>, ()>(known, |mut s: std.Set<str>| -> () { let _ = s.insert(host.clone()) })
+                        }
+                        x
+                    } else { fail e },
+                }
+            }
+            if !follow || !is_redirect(resp.status) { return resp }
+            let loc = resp.header("Location") ?? return resp
+            if loc.trim().len() == 0 { return resp }
+            hops += 1
+            if hops > 10 { fail http.ClientError.Request { method: http.Method.Get, url: cur.url.clone(), kind: http.RequestError.TooManyRedirects { max: 10 } } }
+            apply_redirect(mut cur, resp.status, loc)?
+        }
+    }
+}

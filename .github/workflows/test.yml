@@ -85,6 +85,18 @@ jobs:
           $python tests/crawl_hostile.py "$FCB"
           $python tests/serve_hostile.py "$FCB"
 
+      - name: TLS 1.2 against openssl and a hostile server
+        if: runner.os == 'Linux'
+        run: |
+          python=python3
+          if ! "$python" -c 'import cryptography' 2>/dev/null; then
+            "$python" -m venv "$RUNNER_TEMP/tls-venv"
+            "$RUNNER_TEMP/tls-venv/bin/pip" install --quiet cryptography
+            python="$RUNNER_TEMP/tls-venv/bin/python"
+          fi
+          "$python" tests/tls12_integration.py "$FCB"
+          "$python" tests/tls12_hostile.py "$FCB"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fcb-${{ matrix.os }}

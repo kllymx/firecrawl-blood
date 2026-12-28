@@ -23,7 +23,7 @@ priv layer ApiRoutes: http.Exchange {
 }
 
 /// Runs each scrape on a worker thread, so a slow site holds up nobody else.
-priv layer ScrapeApi(cloud: CloudCfg, allowed: Vec<str>): http.WorkerHandler needs { Web, http.HostLookup } {
+priv layer ScrapeApi(cloud: CloudCfg, allowed: Vec<str>): http.WorkerHandler needs { Web, Web13, http.HostLookup } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if !local_caller(req.header("Host") ?? "", req.header("Origin") ?? "", allowed) {
             return http.Outcome.Reply(json_reply(403, "{\"success\":false,\"error\":\"only programs on this machine may use this server: the Host or Origin header names another site. Start it with --allowed-host NAME to accept that name\"}"))
@@ -55,7 +55,7 @@ pub fn host_name(authority: str) -> str {
     if name.ends_with(".") { name[..(name.len() - 1)].clone() } else { name }
 }
 
-priv fn answer(text: str, cloud: CloudCfg) -> http.Response needs { Web, http.HostLookup } {
+priv fn answer(text: str, cloud: CloudCfg) -> http.Response needs { Web, Web13, http.HostLookup } {
     let v = std.json.Value.parse(text) catch {
         std.json.Bad { .. } => return json_reply(400, "{\"success\":false,\"error\":\"body must be JSON\"}"),
     }
@@ -74,7 +74,7 @@ priv fn json_reply(status: u16, body: str) -> http.Response {
 priv struct ServeError { message: str }
 
 /// Serves until killed. Loopback only, like Firecrawl Local's default.
-pub fn cmd_serve(port: u16, allowed: Vec<str>) -> u8 needs { Web, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn cmd_serve(port: u16, allowed: Vec<str>) -> u8 needs { Web, Web13, http.HostLookup, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     serve_api(port, cloud_cfg(), allowed) catch { ServeError { message } => { std.sys.Stdio.eprintln("serve: $message"); return 1 } }
     0
 }
@@ -92,7 +92,7 @@ priv fn listen(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.s
     }
 }
 
-priv fn serve_api(port: u16, cloud: CloudCfg, allowed: Vec<str>) needs { Web, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
+priv fn serve_api(port: u16, cloud: CloudCfg, allowed: Vec<str>) needs { Web, Web13, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
     let workers = std.num.min(SERVE_WORKERS, http.WorkerPool.max_workers())
     let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: SERVE_QUEUE }, workers }) catch {
         http.WorkerLimitExceeded { .. } => fail ServeError { message: "could not start $workers workers" },

@@ -78,7 +78,7 @@ priv fn json_field_str(v: std.json.Value, key: str) -> str {
 }
 
 /// POST /v2/scrape on Firecrawl cloud.
-pub fn cloud_scrape(url: str, main_only: bool, cfg: CloudCfg) -> CloudResult needs { Web } {
+pub fn cloud_scrape(url: str, main_only: bool, cfg: CloudCfg) -> CloudResult needs { Web13 } {
     let base = cfg.base.clone()
     let origin = "fcb@blood-$VERSION"
     let body = "{\"url\":"
@@ -99,7 +99,7 @@ pub fn cloud_scrape(url: str, main_only: bool, cfg: CloudCfg) -> CloudResult nee
     } catch {
         http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return CloudResult { error: "could not build the Firecrawl cloud request" },
     }
-    let resp = Web.send(signed, false) catch {
+    let resp = Web13.send13(signed, false) catch {
         e => return CloudResult { error: "could not reach Firecrawl cloud: ${std.text.show(e)}" },
     }
     let status = resp.status.to_u64()

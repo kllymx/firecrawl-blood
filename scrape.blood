@@ -59,7 +59,7 @@ pub fn page_of(body: str, ctype: str, url: str, main_only: bool, want_links: boo
 }
 
 /// Scrapes `url` here, and through Firecrawl cloud when this machine was refused and `cloud` is on.
-pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -> Scraped needs { Web, http.HostLookup } {
+pub fn scrape_url(url: str, main_only: bool, timeout_ms: u64, cloud: CloudCfg) -> Scraped needs { Web, Web13, http.HostLookup } {
     let local_err = ""
     let r = fetch_page(url, timeout_ms, true) catch {
         e => {

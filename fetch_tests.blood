@@ -1,8 +1,15 @@
 namespace fcb
 
 /// A site that gives those who take markdown the reply `any`, and those who do not `html`; 0 hangs up.
-priv layer Picky(any: u16, html: u16): Web {
+priv layer Picky(any: u16, html: u16): Web, Web13 {
     fn send(req: http.ClientRequest, _follow: bool) -> http.ClientResponse fails { http.ClientError } {
+        let markdown = (req.headers.get("Accept") ?? "").contains("markdown")
+        let status = if markdown { any } else { html }
+        if status == 0 { fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Timeout { phase: .Header } } }
+        let body = if status >= 400 { "<p>Not here</p>" } else { "<p>Welcome</p><a href=\"/next\">next</a>" }
+        http.ClientResponse { status, url: req.url.clone(), body: std.bytes.of_str(body) }
+    }
+    fn send13(req: http.ClientRequest, _follow: bool) -> http.ClientResponse fails { http.ClientError } {
         let markdown = (req.headers.get("Accept") ?? "").contains("markdown")
         let status = if markdown { any } else { html }
         if status == 0 { fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Timeout { phase: .Header } } }
