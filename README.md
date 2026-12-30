@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/kllymx/firecrawl-blood.svg)](https://bloodpkg.org/pkg/kllymx/firecrawl-blood/)
+
 ![Firecrawl Local, rebuilt in Blood](media/blood.png)
 
 <p align="center">
